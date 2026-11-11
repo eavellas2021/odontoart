@@ -1,0 +1,26 @@
+desde los demas equipos puedo ingresar por el navegador de windows o que debo hacer? 
+
+$showUrlVbs = @"
+On Error Resume Next
+msg = ""
+On Error Resume Next
+msg = ""
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+Set addrs = wmi.ExecQuery("SELECT * FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled=True")
+If WScript.Arguments.Count = 0 Then
+  CreateObject("Shell.Application").ShellExecute "wscript.exe", """" & WScript.ScriptFullName & """ elevated", "", "runas", 1
+  WScript.Quit
+End If
+5. Abra OdontoArt.exe o el icono del Escritorio.
+6. Para otros PCs de la red: doble clic en "Permitir acceso desde la red.vbs"
+   (acepte el aviso de Windows). Luego "Ver direccion de red.vbs".
+Sí. En los demás equipos no instale OdontoArt: basta el navegador (Edge o Chrome), en la misma red WiFi o cable.
+
+En el PC servidor (donde está instalado OdontoArt):
+
+Deje OdontoArt abierto.
+Una vez, doble clic en Permitir acceso desde la red.vbs y acepte el aviso de Windows.
+Doble clic en Ver direccion de red.vbs: le mostrará la dirección, por ejemplo http://192.168.1.25:3001.
+En los otros equipos: abra el navegador y entre a esa dirección. Inicie sesión con el mismo usuario (admin / admin123 u odontologo / odonto123).
+
+Si cierra OdontoArt en el servidor, el resto de PCs deja de poder entrar.

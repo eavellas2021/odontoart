@@ -1,0 +1,30 @@
+﻿OdontoArt para Windows
+======================
+
+Instalacion (una sola vez, sin terminal):
+1. Copie esta carpeta completa a C:\OdontoArt-Windows (o Program Files).
+2. Instale MySQL 8 con el instalador grafico:
+   https://dev.mysql.com/downloads/installer/
+   - Tipo: Server only o Developer Default
+   - Defina contrasena de root (recuerdela)
+   - Deje el servicio MySQL para que inicie con Windows
+3. Si Windows lo pide, instale WebView2 Runtime:
+   https://developer.microsoft.com/microsoft-edge/webview2/
+4. Haga doble clic en "Crear acceso directo.vbs" (opcional).
+5. Abra OdontoArt.exe o el icono del Escritorio.
+6. Para otros PCs de la red: doble clic en "Permitir acceso desde la red.vbs"
+   (acepte el aviso de Windows). Luego "Ver direccion de red.vbs".
+
+Uso diario:
+- Encienda el PC servidor (MySQL arranca solo) y deje OdontoArt abierto.
+- Si pide contrasena de MySQL, escriba la de root y pulse Guardar.
+
+Otros equipos (navegador):
+- Misma red WiFi/cable que el PC servidor.
+- Abra Edge o Chrome y entre a http://IP-DEL-SERVIDOR:3001
+- La IP aparece con "Ver direccion de red.vbs" en el PC servidor.
+- No instale OdontoArt en esos equipos.
+
+Usuarios iniciales:
+- admin / admin123
+- odontologo / odonto123

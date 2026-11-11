@@ -1,0 +1,94 @@
+{
+  "numDocumentoIdObligado": "900500281",
+  "numFactura": "FE13477",
+  "tipoNota": null,
+  "numNota": null,
+  "usuarios": [
+    {
+      "tipoDocumentoIdentificacion": "CC",
+      "numDocumentoIdentificacion": "59831810",
+      "tipoUsuario": "06",
+      "fechaNacimiento": "1975-12-27",
+      "codSexo": "F",
+      "codPaisResidencia": "170",
+      "codMunicipioResidencia": "86001",
+      "codZonaTerritorialResidencia": "01",
+      "incapacidad": "NO",
+      "consecutivo": 1,
+      "codPaisOrigen": "170",
+      "servicios": {
+        "consultas": [
+          {
+            "codPrestador": "860010062301",
+            "fechaInicioAtencion": "2026-09-30 08:00",
+            "numAutorizacion": "22925038",
+            "codConsulta": "890218",
+            "modalidadGrupoServicioTecSal": "01",
+            "grupoServicios": "01",
+            "codServicio": 311,
+            "finalidadTecnologiaSalud": "16",
+            "causaMotivoAtencion": "38",
+            "codDiagnosticoPrincipal": "K045",
+            "codDiagnosticoRelacionado1": null,
+            "codDiagnosticoRelacionado2": null,
+            "codDiagnosticoRelacionado3": null,
+            "tipoDiagnosticoPrincipal": "01",
+            "tipoDocumentoIdentificacion": "CC",
+            "numDocumentoIdentificacion": "67025899",
+            "vrServicio": 53800,
+            "conceptoRecaudo": "05",
+            "valorPagoModerador": 0,
+            "numFEVPagoModerador": null,
+            "consecutivo": 1
+          }
+        ],
+        "procedimientos": [
+          {
+            "codPrestador": "860010062301",
+            "fechaInicioAtencion": "2026-09-30 08:30",
+            "idMIPRES": null,
+            "numAutorizacion": "22925038",
+            "codProcedimiento": "870455",
+            "viaIngresoServicioSalud": "01",
+            "modalidadGrupoServicioTecSal": "01",
+            "grupoServicios": "01",
+            "codServicio": 748,
+            "finalidadTecnologiaSalud": "16",
+            "tipoDocumentoIdentificacion": "CC",
+            "numDocumentoIdentificacion": "67025899",
+            "codDiagnosticoPrincipal": "K045",
+            "codDiagnosticoRelacionado": null,
+            "codComplicacion": null,
+            "vrServicio": 14960,
+            "conceptoRecaudo": "05",
+            "valorPagoModerador": 0,
+            "numFEVPagoModerador": null,
+            "consecutivo": 1
+          },
+          {
+            "codPrestador": "860010062301",
+            "fechaInicioAtencion": "2026-09-30 08:30",
+            "idMIPRES": null,
+            "numAutorizacion": "22925038",
+            "codProcedimiento": "870455",
+            "viaIngresoServicioSalud": "01",
+            "modalidadGrupoServicioTecSal": "01",
+            "grupoServicios": "01",
+            "codServicio": 748,
+            "finalidadTecnologiaSalud": "16",
+            "tipoDocumentoIdentificacion": "CC",
+            "numDocumentoIdentificacion": "67025899",
+            "codDiagnosticoPrincipal": "K045",
+            "codDiagnosticoRelacionado": null,
+            "codComplicacion": null,
+            "vrServicio": 14960,
+            "conceptoRecaudo": "05",
+            "valorPagoModerador": 0,
+            "numFEVPagoModerador": null,
+            "consecutivo": 2
+          }
+        ]
+      }
+    }
+  ]
+}

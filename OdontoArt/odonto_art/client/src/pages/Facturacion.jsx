@@ -1,0 +1,422 @@
+import { useEffect, useState } from 'react';
+import { api } from '../api';
+import { useAuth } from '../auth/AuthContext';
+import { PrintCuentaCobro } from '../components/PrintDocuments';
+import ComboBox from '../components/ComboBox';
+
+function money(n) {
+  return new Intl.NumberFormat('es-CO', {
+    style: 'currency',
+    currency: 'COP',
+    maximumFractionDigits: 0
+  }).format(n || 0);
+}
+
+function esParticular(tipo) {
+  return tipo === '04' || String(tipo || '').toLowerCase() === 'particular';
+}
+
+export default function Facturacion() {
+  const { isAdmin } = useAuth();
+  const [cups, setCups] = useState([]);
+  const [facturas, setFacturas] = useState([]);
+  const [paquetes, setPaquetes] = useState([]);
+  const [config, setConfig] = useState({});
+  const [detalle, setDetalle] = useState(null);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [editCodigo, setEditCodigo] = useState(null);
+  const [editValor, setEditValor] = useState('');
+  const [printCobro, setPrintCobro] = useState(false);
+  const [paqueteForm, setPaqueteForm] = useState({
+    codigo: '',
+    nombre: '',
+    descripcion: '',
+    items: []
+  });
+  const [paqueteCups, setPaqueteCups] = useState('');
+  const [paqueteCant, setPaqueteCant] = useState('1');
+
+  async function refresh() {
+    const [c, f, cfg, pq] = await Promise.all([
+      api.get('/cups'),
+      api.get('/facturas'),
+      api.get('/config'),
+      api.get('/paquetes')
+    ]);
+    setCups(c);
+    setFacturas(f);
+    setConfig(cfg);
+    setPaquetes(pq || []);
+  }
+
+  useEffect(() => {
+    refresh().catch((e) => setErr(e.message));
+  }, []);
+
+  useEffect(() => {
+    if (!printCobro) return undefined;
+    const t = setTimeout(() => {
+      window.print();
+      setTimeout(() => setPrintCobro(false), 250);
+    }, 150);
+    return () => clearTimeout(t);
+  }, [printCobro]);
+
+  async function guardarTarifa(codigo) {
+    try {
+      await api.put(`/cups/${codigo}`, { valor: Number(editValor) });
+      setEditCodigo(null);
+      setMsg(`Tarifa ${codigo} actualizada`);
+      await refresh();
+    } catch (ex) {
+      setErr(ex.message);
+    }
+  }
+
+  async function verFactura(id) {
+    setDetalle(await api.get(`/facturas/${id}`));
+  }
+
+  function imprimirCuentaCobro() {
+    if (!detalle) return;
+    if (!esParticular(detalle.tipo_afiliado)) {
+      setErr(
+        'La cuenta de cobro aplica a atención particular (tipo afiliado Particular / 04). Este paciente tiene otro régimen.'
+      );
+      return;
+    }
+    setErr('');
+    setPrintCobro(true);
+  }
+
+  function addItemPaquete() {
+    if (!paqueteCups) return;
+    const c = cups.find((x) => x.codigo === paqueteCups);
+    if (!c) return;
+    setPaqueteForm((f) => ({
+      ...f,
+      items: [
+        ...f.items,
+        { cups_codigo: c.codigo, nombre: c.nombre, cantidad: Number(paqueteCant) || 1 }
+      ]
+    }));
+    setPaqueteCups('');
+    setPaqueteCant('1');
+  }
+
+  async function crearPaquete(e) {
+    e.preventDefault();
+    setErr('');
+    try {
+      await api.post('/paquetes', paqueteForm);
+      setPaqueteForm({ codigo: '', nombre: '', descripcion: '', items: [] });
+      setMsg('Paquete de servicios creado');
+      await refresh();
+    } catch (ex) {
+      setErr(ex.message);
+    }
+  }
+
+  return (
+    <div>
+      <div className="screen-only">
+        <div className="page-head no-print">
+          <div>
+            <h1>Facturación y CUPS</h1>
+            <p>Tarifas, paquetes de servicios, facturas y cuenta de cobro</p>
+          </div>
+        </div>
+
+        {err && <div className="alert no-print">{err}</div>}
+        {msg && <div className="alert alert-ok no-print">{msg}</div>}
+
+        <div className="card no-print" style={{ marginBottom: '1rem' }}>
+          <h3>Paquetes de servicios (varios CUPS)</h3>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Defina paquetes (ej. higiene + flúor + sellantes) para cargarlos juntos en una sesión clínica.
+          </p>
+          <div className="grid-2">
+            <form onSubmit={crearPaquete} className="form-grid">
+              <div className="field">
+                <label>Código paquete</label>
+                <input
+                  required
+                  value={paqueteForm.codigo}
+                  onChange={(e) => setPaqueteForm({ ...paqueteForm, codigo: e.target.value })}
+                  placeholder="PKG-HIGIENE"
+                />
+              </div>
+              <div className="field">
+                <label>Nombre</label>
+                <input
+                  required
+                  value={paqueteForm.nombre}
+                  onChange={(e) => setPaqueteForm({ ...paqueteForm, nombre: e.target.value })}
+                />
+              </div>
+              <div className="field full">
+                <label>Descripción</label>
+                <input
+                  value={paqueteForm.descripcion}
+                  onChange={(e) => setPaqueteForm({ ...paqueteForm, descripcion: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>Agregar CUPS</label>
+                <ComboBox value={paqueteCups} onChange={(e) => setPaqueteCups(e.target.value)}>
+                  <option value="">—</option>
+                  {cups.map((c) => (
+                    <option key={c.codigo} value={c.codigo}>
+                      {c.codigo} — {c.nombre}
+                    </option>
+                  ))}
+                </ComboBox>
+              </div>
+              <div className="field">
+                <label>Cantidad</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={paqueteCant}
+                  onChange={(e) => setPaqueteCant(e.target.value)}
+                />
+              </div>
+              <div className="actions">
+                <button type="button" className="btn btn-ghost" onClick={addItemPaquete}>
+                  Agregar CUPS al paquete
+                </button>
+                <button className="btn btn-primary" type="submit" disabled={!paqueteForm.items.length}>
+                  Guardar paquete
+                </button>
+              </div>
+              {paqueteForm.items.length > 0 && (
+                <ul className="field full" style={{ margin: 0 }}>
+                  {paqueteForm.items.map((it, i) => (
+                    <li key={`${it.cups_codigo}-${i}`}>
+                      {it.cups_codigo} ×{it.cantidad} — {it.nombre}{' '}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          setPaqueteForm((f) => ({
+                            ...f,
+                            items: f.items.filter((_, idx) => idx !== i)
+                          }))
+                        }
+                      >
+                        Quitar
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </form>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Código</th>
+                    <th>Nombre</th>
+                    <th>Ítems</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paquetes.map((p) => (
+                    <tr key={p.id}>
+                      <td><code>{p.codigo}</code></td>
+                      <td>
+                        {p.nombre}
+                        {p.descripcion && <div className="muted">{p.descripcion}</div>}
+                      </td>
+                      <td>
+                        {(p.items || [])
+                          .map((it) => `${it.cups_codigo}×${it.cantidad}`)
+                          .join(', ') || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                  {!paquetes.length && (
+                    <tr>
+                      <td colSpan={3} className="muted">
+                        Aún no hay paquetes
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid-2 no-print">
+          <div className="card table-wrap">
+            <h3>Catálogo CUPS / tarifas</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Código</th>
+                  <th>Descripción</th>
+                  <th>Tipo</th>
+                  <th>Valor</th>
+                  {isAdmin && <th></th>}
+                </tr>
+              </thead>
+              <tbody>
+                {cups.map((c) => (
+                  <tr key={c.codigo}>
+                    <td>
+                      <code>{c.codigo}</code>
+                    </td>
+                    <td>{c.nombre}</td>
+                    <td>
+                      <span className="badge">{c.tipo}</span>
+                    </td>
+                    <td>
+                      {editCodigo === c.codigo ? (
+                        <input
+                          type="number"
+                          value={editValor}
+                          onChange={(e) => setEditValor(e.target.value)}
+                          style={{ width: 110 }}
+                        />
+                      ) : (
+                        money(c.valor)
+                      )}
+                    </td>
+                    {isAdmin && (
+                      <td>
+                        {editCodigo === c.codigo ? (
+                          <div className="actions">
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={() => guardarTarifa(c.codigo)}
+                            >
+                              OK
+                            </button>
+                            <button
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => setEditCodigo(null)}
+                            >
+                              X
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setEditCodigo(c.codigo);
+                              setEditValor(String(c.valor));
+                            }}
+                          >
+                            Editar
+                          </button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="card">
+            <h3>Facturas / cuentas recientes</h3>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Número</th>
+                    <th>Paciente</th>
+                    <th>Régimen</th>
+                    <th>Fecha</th>
+                    <th>Total</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {facturas.map((f) => (
+                    <tr key={f.id}>
+                      <td>{f.numero}</td>
+                      <td>{f.paciente_nombre}</td>
+                      <td>
+                        {esParticular(f.tipo_afiliado) ? (
+                          <span className="badge">Particular</span>
+                        ) : (
+                          f.tipo_afiliado || '—'
+                        )}
+                      </td>
+                      <td>{f.fecha}</td>
+                      <td>{money(f.total)}</td>
+                      <td>
+                        <button className="btn btn-ghost btn-sm" onClick={() => verFactura(f.id)}>
+                          Ver
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {detalle && (
+              <div style={{ marginTop: 16, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+                <h3>{detalle.numero}</h3>
+                <p style={{ color: 'var(--ink-soft)', margin: 0 }}>
+                  {detalle.paciente_nombre} · {detalle.tipo_identificacion}{' '}
+                  {detalle.numero_identificacion}
+                  {esParticular(detalle.tipo_afiliado) ? ' · Particular' : ''}
+                </p>
+                <p style={{ margin: '0.3rem 0' }}>
+                  Total: <strong>{money(detalle.total)}</strong>
+                </p>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>CUPS</th>
+                      <th>Descripción</th>
+                      <th>Diente</th>
+                      <th>Valor</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(detalle.items || []).map((it) => (
+                      <tr key={it.id}>
+                        <td>{it.cups_codigo}</td>
+                        <td>{it.descripcion}</td>
+                        <td>{it.diente || '—'}</td>
+                        <td>{money(it.valor_total)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div className="actions" style={{ marginTop: 12 }}>
+                  <button className="btn btn-primary" type="button" onClick={imprimirCuentaCobro}>
+                    Imprimir cuenta de cobro
+                  </button>
+                </div>
+                {!esParticular(detalle.tipo_afiliado) && (
+                  <p style={{ color: 'var(--ink-soft)', fontSize: '0.85rem' }}>
+                    Tip: la cuenta de cobro está pensada para afiliados particulares (código 04).
+                    Puede imprimirla de todos modos solo si el paciente está marcado como particular.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="print-root" aria-hidden={!printCobro}>
+        {printCobro && detalle && (
+          <PrintCuentaCobro
+            config={config}
+            paciente={detalle}
+            factura={detalle}
+            items={detalle.items}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
