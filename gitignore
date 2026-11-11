@@ -1,0 +1,5 @@
+*.rar
+*.zip
+OdontoArt-Windows/runtime/
+node_modules/
+.env

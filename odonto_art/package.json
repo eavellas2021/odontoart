@@ -1,0 +1,22 @@
+{
+  "name": "odonto-art",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Historia clínica odontológica IPS - servidor local",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "seed": "npm run seed --prefix server",
+    "db:init": "npm run db:init --prefix server",
+    "db:fresh": "npm run db:fresh --prefix server",
+    "build": "npm run build --prefix client",
+    "build:android": "npm run build --prefix client && flutter build appbundle --release",
+    "build:apk": "npm run build --prefix client && flutter build apk --release",
+    "start": "npm run start --prefix server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
