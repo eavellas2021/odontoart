@@ -21,7 +21,8 @@ export const TIPOS_AFILIADO = [
   { codigo: '03', nombre: 'Vinculado' },
   { codigo: '04', nombre: 'Particular' },
   { codigo: '05', nombre: 'Beneficiario' },
-  { codigo: '06', nombre: 'Otro' }
+  { codigo: '06', nombre: 'Otro' },
+  { codigo: '07', nombre: 'Régimen especial' }
 ];
 
 export const RH_OPTIONS = ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'];

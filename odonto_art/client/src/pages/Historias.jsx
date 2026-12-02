@@ -758,12 +758,7 @@ export default function Historias() {
     try {
       let facturaId = null;
       const existentes = await api.get(`/facturas?historia_id=${historia.id}`);
-      if (existentes.length) {
-        facturaId = existentes[0].id;
-      } else {
-        const f = await generarFactura();
-        if (f) facturaId = f.id;
-      }
+      if (existentes.length) facturaId = existentes[0].id;
       const res = await api.post('/rips/generar', {
         historia_ids: [historia.id],
         numFactura: ripsFactura || null,
@@ -773,7 +768,7 @@ export default function Historias() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `RIPS_${historia.numero_identificacion}_${historia.fecha}.json`;
+      a.download = nombreArchivoFe(res.rips?.numFactura);
       a.click();
       URL.revokeObjectURL(url);
       setMsg('RIPS JSON generado con valores CUPS (Res. 948/2026)');
@@ -794,7 +789,7 @@ export default function Historias() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${res.rips.numFactura || 'factura-cups'}.json`;
+      a.download = nombreArchivoFe(res.rips?.numFactura);
       a.click();
       URL.revokeObjectURL(url);
       setMsg(`Factura CUPS ${res.rips.numFactura} generada`);
@@ -1960,6 +1955,11 @@ export default function Historias() {
       </div>
     </div>
   );
+}
+
+function nombreArchivoFe(numFactura) {
+  const numero = String(numFactura || '').replace(/\D/g, '');
+  return `FE${numero}.json`;
 }
 
 function fechaDia(v) {

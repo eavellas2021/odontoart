@@ -1,3 +1,5 @@
+import { randomUUID } from 'crypto';
+import path from 'path';
 import { createRouter } from './asyncRouter.js';
 import db, { isUniqueError } from './db.js';
 import {
@@ -9,14 +11,27 @@ import {
   DEPARTAMENTOS,
   DIENTES_ADULTO,
   DIENTES_NINO,
+  DIENTES_ADOLESCENTE,
   CONDICIONES_DIENTE,
   ESPECIALIDADES,
   CUPS_ODONTOLOGIA,
   calcularEdad,
+  tipoOdontogramaPorEdad,
   mapTratamientoACups,
   nombreRegimen
 } from './catalogs.js';
 import { enriquecerPaciente, generarRips } from './rips.js';
+import { generarFacturaCups } from './facturaCups.js';
+import {
+  TIPOS_ATENCION,
+  tipoAtencionByCodigo,
+  duracionFromConfig,
+  tiposAtencionConConfig,
+  normalizeSlotInput,
+  assertNoSlotOverlap,
+  calcHoraFin,
+  slotsOverlap
+} from './data/agenda.js';
 import {
   authRequired,
   requireRole,
@@ -24,9 +39,19 @@ import {
   signToken,
   hashPassword
 } from './auth.js';
-import { registerConsentimientoRoutes } from './consentRoutes.js';
+import { registerConsentimientoRoutes, guardarPlantillaConsentimiento, listarPlantillasConsentimiento, borrarPlantillaConsentimiento } from './consentRoutes.js';
+import { registerHcSignatureRoutes } from './hcSignatureRoutes.js';
 
 const router = createRouter();
+
+async function assertHistoriaEditable(id) {
+  const h = await db.prepare('SELECT id, estado FROM historias_clinicas WHERE id = ?').get(id);
+  if (!h) return { ok: false, status: 404, error: 'Historia no encontrada' };
+  if (h.estado === 'cerrada') {
+    return { ok: false, status: 403, error: 'La historia clínica está cerrada y no admite modificaciones' };
+  }
+  return { ok: true };
+}
 
 router.post('/auth/login', async (req, res) => {
   const { usuario, password } = req.body || {};
@@ -61,6 +86,14 @@ router.get('/auth/me', authRequired, async (req, res) => {
 
 router.get('/catalogos', async (_req, res) => {
   const tarifas = await db.prepare('SELECT codigo, nombre, tipo, valor FROM cups_tarifas WHERE activo = 1 ORDER BY codigo').all();
+  const meds = await db
+    .prepare(
+      'SELECT codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida FROM medicamentos WHERE activo = 1 ORDER BY nombre'
+    )
+    .all();
+  const cfgRows = await db.prepare('SELECT clave, valor FROM configuracion').all();
+  const cfg = Object.fromEntries(cfgRows.map((r) => [r.clave, r.valor]));
+  const cie10 = await db.prepare('SELECT codigo, nombre FROM cie10 WHERE activo = 1 ORDER BY codigo').all();
   const especialidadesRows = await db
     .prepare('SELECT nombre FROM especialidades WHERE activo = 1 ORDER BY nombre')
     .all();
@@ -73,17 +106,21 @@ router.get('/catalogos', async (_req, res) => {
     departamentos: DEPARTAMENTOS,
     dientesAdulto: DIENTES_ADULTO,
     dientesNino: DIENTES_NINO,
+    dientesAdolescente: DIENTES_ADOLESCENTE,
     condicionesDiente: CONDICIONES_DIENTE,
     especialidades: especialidadesRows.length
       ? especialidadesRows.map((r) => r.nombre)
       : ESPECIALIDADES,
+    tiposAtencionAgenda: tiposAtencionConConfig(cfg),
+    medicamentos: meds,
     cups: tarifas.length ? tarifas : CUPS_ODONTOLOGIA,
-    cie10: await db.prepare('SELECT codigo, nombre FROM cie10 WHERE activo = 1 ORDER BY codigo').all()
+    cie10
   });
 });
 
 // Consentimiento: rutas públicas de firma (tablet) antes del auth
 registerConsentimientoRoutes(router);
+registerHcSignatureRoutes(router);
 
 router.use(authRequired);
 
@@ -132,17 +169,7 @@ router.put('/especialidades/:id', async (req, res) => {
   }
   if (nombre !== actual.nombre) {
     await db.prepare('UPDATE remisiones SET especialidad_destino = ? WHERE especialidad_destino = ?').run(nombre, actual.nombre);
-    const contra = await db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM information_schema.tables
-         WHERE table_schema = DATABASE() AND table_name = 'contrareferencias'`
-      )
-      .get();
-    if (Number(contra?.c || 0) > 0) {
-      await db
-        .prepare('UPDATE contrareferencias SET especialidad_origen = ? WHERE especialidad_origen = ?')
-        .run(nombre, actual.nombre);
-    }
+    await db.prepare('UPDATE contrareferencias SET especialidad_origen = ? WHERE especialidad_origen = ?').run(nombre, actual.nombre);
     await db.prepare('UPDATE especialistas SET especialidad = ? WHERE especialidad = ?').run(nombre, actual.nombre);
     await db.prepare('UPDATE consentimientos SET especialidad = ? WHERE especialidad = ?').run(nombre, actual.nombre);
   }
@@ -154,6 +181,10 @@ router.get('/config', async (_req, res) => {
   const cfg = Object.fromEntries(rows.map((r) => [r.clave, r.valor]));
   res.json(cfg);
 });
+
+router.post('/config/plantilla-consentimiento', guardarPlantillaConsentimiento);
+router.get('/config/plantilla-consentimiento', listarPlantillasConsentimiento);
+router.post('/config/plantilla-consentimiento/borrar', borrarPlantillaConsentimiento);
 
 router.put('/config', requireRole('admin'), async (req, res) => {
   const upd = await db.prepare(
@@ -247,17 +278,135 @@ router.put('/cups/:codigo', requireRole('admin'), async (req, res) => {
   res.json(await db.prepare('SELECT * FROM cups_tarifas WHERE codigo = ?').get(req.params.codigo));
 });
 
-/* ---------- Pacientes ---------- */
-router.get('/pacientes', async (req, res) => {
+/* ---------- Medicamentos (fórmulas) ---------- */
+router.get('/medicamentos', async (req, res) => {
   const q = (req.query.q || '').trim();
+  const todos = String(req.query.todos || '') === '1';
+  const like = `%${q}%`;
   let rows;
-  if (q) {
+  if (q && todos) {
     rows = await db
       .prepare(
-        `SELECT * FROM pacientes WHERE numero_identificacion LIKE ? OR nombres LIKE ? OR apellidos LIKE ?
-         ORDER BY apellidos, nombres LIMIT 100`
+        `SELECT codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida, activo FROM medicamentos
+         WHERE codigo LIKE ? OR nombre LIKE ? OR presentacion LIKE ?
+         ORDER BY nombre LIMIT 5000`
       )
-      .all(`%${q}%`, `%${q}%`, `%${q}%`);
+      .all(like, like, like);
+  } else if (q) {
+    rows = await db
+      .prepare(
+        `SELECT codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida, activo FROM medicamentos
+         WHERE activo = 1 AND (codigo LIKE ? OR nombre LIKE ? OR presentacion LIKE ?)
+         ORDER BY nombre LIMIT 100`
+      )
+      .all(like, like, like);
+  } else if (todos) {
+    rows = await db
+      .prepare(
+        'SELECT codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida, activo FROM medicamentos ORDER BY nombre LIMIT 5000'
+      )
+      .all();
+  } else {
+    rows = await db
+      .prepare(
+        'SELECT codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida, activo FROM medicamentos WHERE activo = 1 ORDER BY nombre LIMIT 500'
+      )
+      .all();
+  }
+  res.json(rows);
+});
+
+router.post('/medicamentos', requireRole('admin'), async (req, res) => {
+  const b = req.body || {};
+  if (!b.codigo || !b.nombre || !b.presentacion) {
+    return res.status(400).json({ error: 'codigo, nombre y presentacion son obligatorios' });
+  }
+  await db
+    .prepare(
+      `INSERT INTO medicamentos (codigo, nombre, presentacion, posologia_sugerida, cantidad_sugerida, activo)
+       VALUES (?,?,?,?,?,1)
+       ON DUPLICATE KEY UPDATE
+         nombre = VALUES(nombre),
+         presentacion = VALUES(presentacion),
+         posologia_sugerida = COALESCE(VALUES(posologia_sugerida), posologia_sugerida),
+         cantidad_sugerida = COALESCE(VALUES(cantidad_sugerida), cantidad_sugerida),
+         activo = 1`
+    )
+    .run(
+      String(b.codigo).trim(),
+      b.nombre.trim(),
+      b.presentacion.trim(),
+      b.posologia_sugerida?.trim() || null,
+      b.cantidad_sugerida != null ? Number(b.cantidad_sugerida) : null
+    );
+  res.status(201).json(await db.prepare('SELECT * FROM medicamentos WHERE codigo = ?').get(b.codigo));
+});
+
+router.put('/medicamentos/:codigo', requireRole('admin'), async (req, res) => {
+  const b = req.body || {};
+  const existing = await db.prepare('SELECT * FROM medicamentos WHERE codigo = ?').get(req.params.codigo);
+  if (!existing) return res.status(404).json({ error: 'Medicamento no encontrado' });
+  await db
+    .prepare(
+      `UPDATE medicamentos SET
+        nombre = ?, presentacion = ?, posologia_sugerida = ?, cantidad_sugerida = ?, activo = COALESCE(?, activo)
+       WHERE codigo = ?`
+    )
+    .run(
+      b.nombre ?? existing.nombre,
+      b.presentacion ?? existing.presentacion,
+      b.posologia_sugerida !== undefined ? b.posologia_sugerida || null : existing.posologia_sugerida,
+      b.cantidad_sugerida !== undefined ? (b.cantidad_sugerida != null ? Number(b.cantidad_sugerida) : null) : existing.cantidad_sugerida,
+      b.activo == null ? null : Number(b.activo),
+      req.params.codigo
+    );
+  res.json(await db.prepare('SELECT * FROM medicamentos WHERE codigo = ?').get(req.params.codigo));
+});
+
+router.post('/catalogos/importar-cups', requireRole('admin'), async (req, res) => {
+  const { syncCupsFromExcel } = await import('./importCatalogs.js');
+  const result = await syncCupsFromExcel(db, { fallback: false });
+  res.json({ ok: true, ...result });
+});
+
+router.post('/catalogos/sincronizar-medicamentos', requireRole('admin'), async (req, res) => {
+  const { syncMedicamentosCatalog } = await import('./importCatalogs.js');
+  const result = await syncMedicamentosCatalog(db);
+  res.json({ ok: true, ...result });
+});
+
+router.post('/catalogos/importar-medicamentos', requireRole('admin'), async (req, res) => {
+  const { syncMedicamentosFromExcel, DATA_DIR } = await import('./importCatalogs.js');
+  const filePath = req.body?.archivo
+    ? path.join(DATA_DIR, path.basename(req.body.archivo))
+    : path.join(DATA_DIR, 'medicamentos.xlsx');
+  const result = await syncMedicamentosFromExcel(db, filePath);
+  if (!result.imported) {
+    return res.status(400).json({ error: 'No se encontraron medicamentos en el archivo Excel' });
+  }
+  res.json({ ok: true, ...result });
+});
+
+/* ---------- Pacientes ---------- */
+function tokensBusquedaPaciente(q) {
+  return String(q || '')
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/[%_\\]/g, ''))
+    .filter((t) => t.length > 0)
+    .slice(0, 10);
+}
+
+router.get('/pacientes', async (req, res) => {
+  const q = (req.query.q || '').trim();
+  const tokens = tokensBusquedaPaciente(q);
+  let rows;
+  if (tokens.length) {
+    const haystack = "CONCAT_WS(' ', nombres, apellidos, numero_identificacion)";
+    const where = tokens.map(() => `${haystack} LIKE ?`).join(' AND ');
+    rows = await db
+      .prepare(`SELECT * FROM pacientes WHERE ${where} ORDER BY apellidos, nombres LIMIT 100`)
+      .all(...tokens.map((t) => `%${t}%`));
   } else {
     rows = await db.prepare('SELECT * FROM pacientes ORDER BY apellidos, nombres LIMIT 200').all();
   }
@@ -471,13 +620,17 @@ router.post('/especialistas/:id/activar', async (req, res) => {
 
 /* ---------- Agendas ---------- */
 router.get('/agendas', async (req, res) => {
-  const { especialista_id, anio, mes } = req.query;
+  const { especialista_id, anio, mes, especialidad } = req.query;
   let sql = `SELECT a.*, e.nombres || ' ' || e.apellidos AS especialista_nombre, e.especialidad
              FROM agendas a JOIN especialistas e ON e.id = a.especialista_id WHERE 1=1`;
   const params = [];
   if (especialista_id) {
     sql += ' AND a.especialista_id = ?';
     params.push(especialista_id);
+  }
+  if (especialidad) {
+    sql += ' AND e.especialidad = ?';
+    params.push(especialidad);
   }
   if (anio) {
     sql += ' AND a.anio = ?';
@@ -491,6 +644,24 @@ router.get('/agendas', async (req, res) => {
   res.json(await db.prepare(sql).all(...params));
 });
 
+async function loadConfigMap() {
+  const rows = await db.prepare('SELECT clave, valor FROM configuracion').all();
+  return Object.fromEntries(rows.map((r) => [r.clave, r.valor]));
+}
+
+async function insertAgendaSlots(agendaId, slots, config) {
+  const cfg = config || (await loadConfigMap());
+  const ins = await db.prepare(
+    `INSERT INTO agenda_slots (agenda_id, fecha, hora, hora_fin, tipo_atencion, duracion_min, disponible)
+     VALUES (?,?,?,?,?,?,1)`
+  );
+  for (const raw of slots || []) {
+    const s = normalizeSlotInput(raw, cfg);
+    await assertNoSlotOverlap(db, agendaId, s.fecha, s.hora, s.hora_fin);
+    await ins.run(agendaId, s.fecha, s.hora, s.hora_fin, s.tipo_atencion, s.duracion_min);
+  }
+}
+
 router.post('/agendas', async (req, res) => {
   const { especialista_id, anio, mes, slots } = req.body || {};
   if (!especialista_id || !anio || !mes) {
@@ -502,12 +673,7 @@ router.post('/agendas', async (req, res) => {
       .prepare('INSERT INTO agendas (especialista_id, anio, mes) VALUES (?,?,?)')
       .run(especialista_id, anio, mes);
     const agendaId = info.lastInsertRowid;
-    const ins = await db.prepare(
-      'INSERT INTO agenda_slots (agenda_id, fecha, hora, disponible) VALUES (?,?,?,1)'
-    );
-    for (const s of slots || []) {
-      await ins.run(agendaId, s.fecha, s.hora);
-    }
+    await insertAgendaSlots(agendaId, slots);
     return agendaId;
   });
 
@@ -515,8 +681,32 @@ router.post('/agendas', async (req, res) => {
     const id = await create();
     res.status(201).json(await getAgendaDetalle(id));
   } catch (e) {
+    if (e.message === 'SLOT_OVERLAP') {
+      return res.status(409).json({ error: 'Hay franjas que se solapan en el mismo día' });
+    }
     if (isUniqueError(e)) {
       return res.status(409).json({ error: 'Ya existe agenda para ese especialista/mes' });
+    }
+    throw e;
+  }
+});
+
+router.post('/agendas/:id/slots', async (req, res) => {
+  const agenda = await db.prepare('SELECT id FROM agendas WHERE id = ?').get(req.params.id);
+  if (!agenda) return res.status(404).json({ error: 'Agenda no encontrada' });
+  const slots = Array.isArray(req.body?.slots) ? req.body.slots : req.body?.fecha ? [req.body] : [];
+  if (!slots.length) {
+    return res.status(400).json({ error: 'Indique al menos una franja (fecha, hora, tipo)' });
+  }
+  try {
+    await insertAgendaSlots(agenda.id, slots);
+    res.status(201).json(await getAgendaDetalle(agenda.id));
+  } catch (e) {
+    if (e.message === 'SLOT_OVERLAP') {
+      return res.status(409).json({ error: 'La franja se solapa con otra existente' });
+    }
+    if (isUniqueError(e)) {
+      return res.status(409).json({ error: 'Ya existe una franja con esa fecha y hora' });
     }
     throw e;
   }
@@ -553,7 +743,7 @@ async function getAgendaDetalle(id) {
 
 /* ---------- Citas ---------- */
 router.get('/citas', async (req, res) => {
-  const { fecha, paciente_id, especialista_id, desde, hasta, proximas } = req.query;
+  const { fecha, paciente_id, especialista_id, especialidad, desde, hasta, proximas } = req.query;
   let sql = `SELECT c.*,
       p.nombres || ' ' || p.apellidos AS paciente_nombre,
       p.numero_identificacion,
@@ -581,7 +771,7 @@ router.get('/citas', async (req, res) => {
   }
   if (proximas === '1') {
     const hoy = new Date().toISOString().slice(0, 10);
-    sql += ' AND c.fecha >= ? AND c.estado IN (\'programada\',\'confirmada\')';
+    sql += ` AND c.fecha >= ? AND c.estado IN ('programada','confirmada','reprogramada')`;
     params.push(hoy);
   }
   if (paciente_id) {
@@ -592,9 +782,58 @@ router.get('/citas', async (req, res) => {
     sql += ' AND c.especialista_id = ?';
     params.push(especialista_id);
   }
+  if (especialidad) {
+    sql += ' AND e.especialidad = ?';
+    params.push(especialidad);
+  }
   sql += ' ORDER BY c.fecha ASC, c.hora ASC';
   res.json(await db.prepare(sql).all(...params));
 });
+
+function normalizarHoraCita(hora) {
+  const m = String(hora || '').trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return String(hora || '').slice(0, 5);
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
+function duracionCita(minutos) {
+  const n = Number(minutos);
+  return n > 0 ? n : 30;
+}
+
+function finCita(hora, minutos) {
+  return calcHoraFin(normalizarHoraCita(hora), duracionCita(minutos));
+}
+
+function mensajeCruceCita(row) {
+  const dur = duracionCita(row.duracion_min);
+  const ini = normalizarHoraCita(row.hora);
+  const fin = finCita(ini, dur);
+  return `Ese especialista ya tiene una cita de ${ini} a ${fin} (${dur} min). Puede agendar a partir de las ${fin}.`;
+}
+
+async function buscarCruceCita(especialistaId, fecha, hora, duracionMin, excludeId = null) {
+  const rows = await db
+    .prepare(
+      `SELECT id, hora, duracion_min FROM citas
+       WHERE especialista_id = ? AND fecha = ? AND estado <> 'cancelada'`
+    )
+    .all(especialistaId, fecha);
+  const ini = normalizarHoraCita(hora);
+  const fin = finCita(ini, duracionMin);
+  return (
+    rows.find((r) => {
+      if (excludeId && String(r.id) === String(excludeId)) return false;
+      return slotsOverlap(ini, fin, normalizarHoraCita(r.hora), finCita(r.hora, r.duracion_min));
+    }) || null
+  );
+}
+
+function errorHorarioOcupado(cruce) {
+  const err = new Error('CITA_HORARIO_OCUPADO');
+  err.detalle = mensajeCruceCita(cruce);
+  return err;
+}
 
 router.post('/citas', async (req, res) => {
   const b = req.body || {};
@@ -602,16 +841,28 @@ router.post('/citas', async (req, res) => {
     return res.status(400).json({ error: 'Faltan campos obligatorios de la cita' });
   }
 
+  const cfg = await loadConfigMap();
   const book = db.transaction(async () => {
+    let tipoAtencion = b.tipo_atencion || null;
+    let duracionMin = b.duracion_min != null ? Number(b.duracion_min) : null;
     if (b.slot_id) {
       const slot = await db.prepare('SELECT * FROM agenda_slots WHERE id = ?').get(b.slot_id);
       if (!slot || !slot.disponible) throw new Error('SLOT_NO_DISPONIBLE');
+      tipoAtencion = (tipoAtencion ? tipoAtencionByCodigo(tipoAtencion) : tipoAtencionByCodigo(slot.tipo_atencion)).codigo;
+      duracionMin = duracionMin || slot.duracion_min || duracionFromConfig(tipoAtencion, cfg);
+    } else {
+      tipoAtencion = tipoAtencionByCodigo(tipoAtencion || 'valoracion').codigo;
+      duracionMin = duracionMin || duracionFromConfig(tipoAtencion, cfg);
+    }
+    const cruce = await buscarCruceCita(b.especialista_id, b.fecha, b.hora, duracionMin);
+    if (cruce) throw errorHorarioOcupado(cruce);
+    if (b.slot_id) {
       await db.prepare('UPDATE agenda_slots SET disponible = 0 WHERE id = ?').run(b.slot_id);
     }
     const info = await db
       .prepare(
-        `INSERT INTO citas (paciente_id, especialista_id, slot_id, fecha, hora, motivo, estado)
-         VALUES (?,?,?,?,?,?,?)`
+        `INSERT INTO citas (paciente_id, especialista_id, slot_id, fecha, hora, motivo, tipo_atencion, duracion_min, estado, fecha_recordatorio)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         b.paciente_id,
@@ -620,7 +871,10 @@ router.post('/citas', async (req, res) => {
         b.fecha,
         b.hora,
         b.motivo,
-        'programada'
+        tipoAtencion,
+        duracionMin,
+        'programada',
+        b.fecha_recordatorio || null
       );
     return info.lastInsertRowid;
   });
@@ -641,6 +895,9 @@ router.post('/citas', async (req, res) => {
   } catch (e) {
     if (e.message === 'SLOT_NO_DISPONIBLE') {
       return res.status(409).json({ error: 'El horario ya no está disponible' });
+    }
+    if (e.message === 'CITA_HORARIO_OCUPADO') {
+      return res.status(409).json({ error: e.detalle || 'Ese horario se cruza con otra cita del especialista' });
     }
     throw e;
   }
@@ -665,7 +922,16 @@ async function getCitaDetalle(id) {
 
 router.patch('/citas/:id/estado', async (req, res) => {
   const { estado } = req.body || {};
-  const permitidos = ['programada', 'confirmada', 'cancelada', 'cumplida', 'no_asistio'];
+  const permitidos = [
+    'programada',
+    'confirmada',
+    'sala_espera',
+    'en_consultorio',
+    'completada',
+    'cancelada',
+    'reprogramada',
+    'no_asistio'
+  ];
   if (!permitidos.includes(estado)) {
     return res.status(400).json({ error: 'Estado inválido' });
   }
@@ -690,8 +956,8 @@ router.put('/citas/:id', async (req, res) => {
   if (cita.estado === 'cancelada') {
     return res.status(400).json({ error: 'No se puede reprogramar una cita cancelada' });
   }
-  if (cita.estado === 'cumplida') {
-    return res.status(400).json({ error: 'No se puede reprogramar una cita ya cumplida' });
+  if (cita.estado === 'completada' || cita.estado === 'cumplida') {
+    return res.status(400).json({ error: 'No se puede reprogramar una cita ya completada' });
   }
 
   const nuevaFecha = b.fecha || cita.fecha;
@@ -707,16 +973,20 @@ router.put('/citas/:id', async (req, res) => {
       }
 
       let slotFinal = null;
+      let tipoAtencion = b.tipo_atencion != null ? tipoAtencionByCodigo(b.tipo_atencion).codigo : tipoAtencionByCodigo(cita.tipo_atencion).codigo;
+      let duracionMin = b.duracion_min != null ? Number(b.duracion_min) : cita.duracion_min;
       if (nuevoSlotId) {
         const slot = await db.prepare('SELECT * FROM agenda_slots WHERE id = ?').get(nuevoSlotId);
         if (!slot || !slot.disponible) throw new Error('SLOT_NO_DISPONIBLE');
         await db.prepare('UPDATE agenda_slots SET disponible = 0 WHERE id = ?').run(nuevoSlotId);
         slotFinal = nuevoSlotId;
+        tipoAtencion = tipoAtencionByCodigo(slot.tipo_atencion).codigo;
+        duracionMin = slot.duracion_min || duracionMin;
       } else {
         // Buscar slot que coincida con especialista/fecha/hora en alguna agenda
         const slotMatch = await db
           .prepare(
-            `SELECT s.id FROM agenda_slots s
+            `SELECT s.id, s.tipo_atencion, s.duracion_min FROM agenda_slots s
              JOIN agendas a ON a.id = s.agenda_id
              WHERE a.especialista_id = ? AND s.fecha = ? AND s.hora = ? AND s.disponible = 1
              LIMIT 1`
@@ -725,13 +995,34 @@ router.put('/citas/:id', async (req, res) => {
         if (slotMatch) {
           await db.prepare('UPDATE agenda_slots SET disponible = 0 WHERE id = ?').run(slotMatch.id);
           slotFinal = slotMatch.id;
+          tipoAtencion = tipoAtencionByCodigo(slotMatch.tipo_atencion).codigo;
+          duracionMin = slotMatch.duracion_min || duracionMin;
         }
       }
 
+      const cruce = await buscarCruceCita(
+        cita.especialista_id,
+        nuevaFecha,
+        nuevaHora,
+        duracionMin,
+        cita.id
+      );
+      if (cruce) throw errorHorarioOcupado(cruce);
+
       await db.prepare(
-        `UPDATE citas SET fecha = ?, hora = ?, motivo = ?, slot_id = ?, estado = 'programada'
+        `UPDATE citas SET fecha = ?, hora = ?, motivo = ?, slot_id = ?, tipo_atencion = ?, duracion_min = ?,
+          estado = 'reprogramada', fecha_recordatorio = ?
          WHERE id = ?`
-      ).run(nuevaFecha, nuevaHora, nuevoMotivo, slotFinal, req.params.id);
+      ).run(
+        nuevaFecha,
+        nuevaHora,
+        nuevoMotivo,
+        slotFinal,
+        tipoAtencion,
+        duracionMin,
+        b.fecha_recordatorio !== undefined ? b.fecha_recordatorio || null : cita.fecha_recordatorio,
+        req.params.id
+      );
     });
     await tx();
     res.json(await getCitaDetalle(req.params.id));
@@ -739,8 +1030,35 @@ router.put('/citas/:id', async (req, res) => {
     if (e.message === 'SLOT_NO_DISPONIBLE') {
       return res.status(409).json({ error: 'El nuevo horario ya no está disponible' });
     }
+    if (e.message === 'CITA_HORARIO_OCUPADO') {
+      return res.status(409).json({ error: e.detalle || 'Ese horario se cruza con otra cita del especialista' });
+    }
     throw e;
   }
+});
+
+router.delete('/citas/:id', async (req, res) => {
+  const cita = await db.prepare('SELECT * FROM citas WHERE id = ?').get(req.params.id);
+  if (!cita) return res.status(404).json({ error: 'Cita no encontrada' });
+  if (['completada', 'cumplida', 'en_consultorio'].includes(cita.estado)) {
+    return res.status(400).json({ error: 'No se puede eliminar una cita de un paciente que ya fue atendido' });
+  }
+  const historia = await db
+    .prepare('SELECT id FROM historias_clinicas WHERE cita_id = ? LIMIT 1')
+    .get(req.params.id);
+  if (historia) {
+    return res.status(400).json({
+      error: 'No se puede eliminar la cita porque el paciente ya tiene historia clínica de esa atención'
+    });
+  }
+  const tx = db.transaction(async () => {
+    if (cita.slot_id) {
+      await db.prepare('UPDATE agenda_slots SET disponible = 1 WHERE id = ?').run(cita.slot_id);
+    }
+    await db.prepare('DELETE FROM citas WHERE id = ?').run(req.params.id);
+  });
+  await tx();
+  res.json({ ok: true });
 });
 
 router.post('/citas/:id/cancelar', async (req, res) => {
@@ -761,6 +1079,20 @@ router.post('/citas/:id/cancelar', async (req, res) => {
   res.json(await getCitaDetalle(req.params.id));
 });
 
+router.patch('/citas/:id/recordatorio', async (req, res) => {
+  const cita = await db.prepare('SELECT * FROM citas WHERE id = ?').get(req.params.id);
+  if (!cita) return res.status(404).json({ error: 'Cita no encontrada' });
+  const enviado = req.body?.enviado ? 1 : 0;
+  const fechaRec =
+    req.body?.fecha_recordatorio !== undefined
+      ? req.body.fecha_recordatorio || null
+      : cita.fecha_recordatorio;
+  await db
+    .prepare('UPDATE citas SET recordatorio_enviado = ?, fecha_recordatorio = ? WHERE id = ?')
+    .run(enviado, fechaRec, req.params.id);
+  res.json(await getCitaDetalle(req.params.id));
+});
+
 /* ---------- Historias clínicas ---------- */
 async function getHistoriaCompleta(id) {
   const h = await db
@@ -771,7 +1103,8 @@ async function getHistoriaCompleta(id) {
         p.ciudad, p.departamento, p.telefono_movil, p.eps_nombre, p.eps_codigo, p.tipo_afiliado,
         p.numero_autorizacion AS paciente_numero_autorizacion,
         e.nombres || ' ' || e.apellidos AS especialista_nombre, e.especialidad AS especialista_especialidad,
-        e.registro_medico AS especialista_registro, e.documento_identificacion AS especialista_documento
+        e.registro_medico AS especialista_registro, e.documento_identificacion AS especialista_documento,
+        e.firma_digital AS especialista_firma
        FROM historias_clinicas h
        JOIN pacientes p ON p.id = h.paciente_id
        LEFT JOIN especialistas e ON e.id = h.especialista_id
@@ -781,6 +1114,13 @@ async function getHistoriaCompleta(id) {
   if (!h) return null;
   h.edad = calcularEdad(h.fecha_nacimiento);
   h.regimen_nombre = nombreRegimen(h.tipo_afiliado);
+  try {
+    h.anamnesis = typeof h.anamnesis === 'string' && h.anamnesis
+      ? JSON.parse(h.anamnesis)
+      : h.anamnesis || {};
+  } catch {
+    h.anamnesis = {};
+  }
   h.dientes = await db
     .prepare('SELECT * FROM odontograma_dientes WHERE historia_id = ? ORDER BY numero_diente')
     .all(id);
@@ -794,9 +1134,26 @@ async function getHistoriaCompleta(id) {
   h.remisiones = await db
     .prepare('SELECT * FROM remisiones WHERE historia_id = ? ORDER BY id DESC')
     .all(id);
+  h.contrareferencias = await db
+    .prepare('SELECT * FROM contrareferencias WHERE historia_id = ? ORDER BY id DESC')
+    .all(id);
   h.sesion_procedimientos = await db
     .prepare('SELECT * FROM sesion_procedimientos WHERE historia_id = ? ORDER BY orden, id')
     .all(id);
+  h.cups_asignados = await db
+    .prepare(
+      `SELECT 'Sesión' AS origen, h2.fecha, s.cups_codigo, s.descripcion, s.cantidad, s.diente, NULL AS factura_numero
+       FROM sesion_procedimientos s
+       JOIN historias_clinicas h2 ON h2.id = s.historia_id
+       WHERE h2.paciente_id = ?
+       UNION ALL
+       SELECT 'Factura', f.fecha, i.cups_codigo, i.descripcion, i.cantidad, i.diente, f.numero
+       FROM factura_items i
+       JOIN facturas f ON f.id = i.factura_id
+       WHERE f.paciente_id = ?
+       ORDER BY fecha, cups_codigo`
+    )
+    .all(h.paciente_id, h.paciente_id);
   return h;
 }
 
@@ -805,7 +1162,8 @@ router.get('/historias', async (req, res) => {
   if (!paciente_id) return res.status(400).json({ error: 'paciente_id requerido' });
   const rows = await db
     .prepare(
-      `SELECT h.id, h.fecha, h.motivo_consulta, h.tipo_odontograma,
+      `SELECT h.id, h.fecha, h.motivo_consulta, h.tipo_odontograma, h.estado,
+        h.anamnesis, h.enfermedad_actual, h.antecedentes,
         e.nombres || ' ' || e.apellidos AS especialista_nombre
        FROM historias_clinicas h
        LEFT JOIN especialistas e ON e.id = h.especialista_id
@@ -831,15 +1189,15 @@ router.post('/historias', async (req, res) => {
     (await db.prepare('SELECT fecha_nacimiento FROM pacientes WHERE id = ?').get(b.paciente_id))
       ?.fecha_nacimiento
   );
-  const tipoOd = b.tipo_odontograma || (edad !== null && edad < 12 ? 'nino' : 'adulto');
+  const tipoOd = b.tipo_odontograma || tipoOdontogramaPorEdad(edad);
 
   const info = await db
     .prepare(
       `INSERT INTO historias_clinicas (
         paciente_id, cita_id, especialista_id, fecha, motivo_consulta, enfermedad_actual,
         antecedentes, examen_estomatologico, plan_tratamiento, diagnostico, diagnostico_cie,
-        observaciones, numero_autorizacion, tipo_odontograma
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        observaciones, anamnesis, numero_autorizacion, tipo_odontograma
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     )
     .run(
       b.paciente_id,
@@ -854,6 +1212,7 @@ router.post('/historias', async (req, res) => {
       b.diagnostico || null,
       b.diagnostico_cie || null,
       b.observaciones || null,
+      typeof b.anamnesis === 'string' ? b.anamnesis : JSON.stringify(b.anamnesis || {}),
       String(b.numero_autorizacion || '').trim() || null,
       tipoOd
     );
@@ -861,18 +1220,17 @@ router.post('/historias', async (req, res) => {
 });
 
 router.put('/historias/:id', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
-  const existing = await db.prepare('SELECT id FROM historias_clinicas WHERE id = ?').get(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Historia no encontrada' });
   if (!String(b.numero_autorizacion || '').trim()) {
     return res.status(400).json({ error: 'El número de autorización es obligatorio en cada consulta' });
   }
-
   await db.prepare(
     `UPDATE historias_clinicas SET
       especialista_id=?, fecha=?, motivo_consulta=?, enfermedad_actual=?, antecedentes=?,
       examen_estomatologico=?, plan_tratamiento=?, diagnostico=?, diagnostico_cie=?,
-      observaciones=?, numero_autorizacion=?, tipo_odontograma=?,
+      observaciones=?, anamnesis=?, numero_autorizacion=?, tipo_odontograma=?,
       updated_at=datetime('now','localtime')
      WHERE id=?`
   ).run(
@@ -886,6 +1244,7 @@ router.put('/historias/:id', async (req, res) => {
     b.diagnostico || null,
     b.diagnostico_cie || null,
     b.observaciones || null,
+    typeof b.anamnesis === 'string' ? b.anamnesis : JSON.stringify(b.anamnesis || {}),
     String(b.numero_autorizacion || '').trim(),
     b.tipo_odontograma || 'adulto',
     req.params.id
@@ -895,6 +1254,8 @@ router.put('/historias/:id', async (req, res) => {
 
 /* Odontograma / diagnóstico por diente */
 router.put('/historias/:id/odontograma', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const dientes = req.body?.dientes || [];
   const tx = db.transaction(async () => {
     await db.prepare('DELETE FROM odontograma_dientes WHERE historia_id = ?').run(req.params.id);
@@ -922,6 +1283,8 @@ router.put('/historias/:id/odontograma', async (req, res) => {
 
 /* Fórmula médica */
 router.post('/historias/:id/formulas', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   const meds = typeof b.medicamentos === 'string' ? b.medicamentos : JSON.stringify(b.medicamentos || []);
   const info = await db
@@ -934,6 +1297,8 @@ router.post('/historias/:id/formulas', async (req, res) => {
 
 /* Laboratorios / imágenes */
 router.post('/historias/:id/ordenes', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   if (!b.tipo || !b.examenes) return res.status(400).json({ error: 'tipo y examenes requeridos' });
   const examenes =
@@ -961,8 +1326,28 @@ router.post('/historias/:id/ordenes', async (req, res) => {
   res.status(201).json(await db.prepare('SELECT * FROM ordenes_laboratorio WHERE id = ?').get(info.lastInsertRowid));
 });
 
+router.patch('/historias/:id/ordenes/:ordenId', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+  const b = req.body || {};
+  const row = await db
+    .prepare('SELECT * FROM ordenes_laboratorio WHERE id = ? AND historia_id = ?')
+    .get(req.params.ordenId, req.params.id);
+  if (!row) return res.status(404).json({ error: 'Orden no encontrada' });
+  await db
+    .prepare(
+      `UPDATE ordenes_laboratorio
+       SET lectura = ?, impresion_diagnostica = ?
+       WHERE id = ?`
+    )
+    .run(b.lectura ?? row.lectura, b.impresion_diagnostica ?? row.impresion_diagnostica, req.params.ordenId);
+  res.json(await db.prepare('SELECT * FROM ordenes_laboratorio WHERE id = ?').get(req.params.ordenId));
+});
+
 /* Incapacidad */
 router.post('/historias/:id/incapacidades', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   if (!b.fecha_inicio || !b.fecha_fin || b.dias == null) {
     return res.status(400).json({ error: 'fecha_inicio, fecha_fin y dias requeridos' });
@@ -987,6 +1372,8 @@ router.post('/historias/:id/incapacidades', async (req, res) => {
 
 /* Endodoncia */
 router.post('/historias/:id/endodoncias', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   if (!b.diente) return res.status(400).json({ error: 'diente requerido' });
   const info = await db
@@ -1012,6 +1399,10 @@ router.post('/historias/:id/endodoncias', async (req, res) => {
 });
 
 router.put('/endodoncias/:id', async (req, res) => {
+  const endo = await db.prepare('SELECT historia_id FROM endodoncias WHERE id = ?').get(req.params.id);
+  if (!endo) return res.status(404).json({ error: 'Registro no encontrado' });
+  const check = await assertHistoriaEditable(endo.historia_id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   await db.prepare(
     `UPDATE endodoncias SET
@@ -1036,6 +1427,8 @@ router.put('/endodoncias/:id', async (req, res) => {
 
 /* Periodontograma */
 router.put('/historias/:id/periodontograma', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const dientes = req.body?.dientes || [];
   const tx = db.transaction(async () => {
     await db.prepare('DELETE FROM periodontograma WHERE historia_id = ?').run(req.params.id);
@@ -1069,8 +1462,10 @@ router.put('/historias/:id/periodontograma', async (req, res) => {
   res.json(await getHistoriaCompleta(req.params.id));
 });
 
-/* Remisiones */
+/* Referencias (remisiones) */
 router.post('/historias/:id/remisiones', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const b = req.body || {};
   if (!b.especialidad_destino || !b.motivo) {
     return res.status(400).json({ error: 'especialidad_destino y motivo son obligatorios' });
@@ -1094,19 +1489,108 @@ router.post('/historias/:id/remisiones', async (req, res) => {
   res.status(201).json(await db.prepare('SELECT * FROM remisiones WHERE id = ?').get(info.lastInsertRowid));
 });
 
+router.put('/historias/:id/remisiones/:remisionId', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+  const b = req.body || {};
+  if (!b.especialidad_destino || !b.motivo) {
+    return res.status(400).json({ error: 'especialidad_destino y motivo son obligatorios' });
+  }
+  const row = await db
+    .prepare('SELECT id FROM remisiones WHERE id = ? AND historia_id = ?')
+    .get(req.params.remisionId, req.params.id);
+  if (!row) return res.status(404).json({ error: 'Referencia no encontrada' });
+  await db
+    .prepare(
+      `UPDATE remisiones SET
+        fecha = ?, especialidad_destino = ?, motivo = ?, diagnostico = ?,
+        diagnostico_cie = ?, hallazgos = ?, urgencia = ?
+       WHERE id = ? AND historia_id = ?`
+    )
+    .run(
+      b.fecha || new Date().toISOString().slice(0, 10),
+      b.especialidad_destino,
+      b.motivo,
+      b.diagnostico || null,
+      b.diagnostico_cie || null,
+      b.hallazgos || null,
+      b.urgencia || 'Rutina',
+      req.params.remisionId,
+      req.params.id
+    );
+  res.json(await db.prepare('SELECT * FROM remisiones WHERE id = ?').get(req.params.remisionId));
+});
+
+/* Contra-referencias */
+router.post('/historias/:id/contrareferencias', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
+  const b = req.body || {};
+  if (!b.especialidad_origen) {
+    return res.status(400).json({ error: 'especialidad_origen es obligatorio' });
+  }
+  const info = await db
+    .prepare(
+      `INSERT INTO contrareferencias
+       (historia_id, referencia_id, fecha, especialidad_origen, resumen_atencion,
+        diagnostico, diagnostico_cie, tratamiento_realizado, recomendaciones)
+       VALUES (?,?,?,?,?,?,?,?,?)`
+    )
+    .run(
+      req.params.id,
+      b.referencia_id || null,
+      b.fecha || new Date().toISOString().slice(0, 10),
+      b.especialidad_origen,
+      b.resumen_atencion || '',
+      b.diagnostico || null,
+      b.diagnostico_cie || null,
+      b.tratamiento_realizado || null,
+      b.recomendaciones || null
+    );
+  res.status(201).json(await db.prepare('SELECT * FROM contrareferencias WHERE id = ?').get(info.lastInsertRowid));
+});
+
+router.post('/historias/:id/cerrar', async (req, res) => {
+  const h = await db.prepare('SELECT id, estado FROM historias_clinicas WHERE id = ?').get(req.params.id);
+  if (!h) return res.status(404).json({ error: 'Historia no encontrada' });
+  if (h.estado === 'cerrada') return res.status(400).json({ error: 'La historia ya está cerrada' });
+  await db
+    .prepare(
+      `UPDATE historias_clinicas SET estado = 'cerrada', fecha_cierre = NOW(), cerrada_por = ? WHERE id = ?`
+    )
+    .run(req.user.id, req.params.id);
+  res.json(await getHistoriaCompleta(req.params.id));
+});
+
+router.post('/historias/:id/reabrir', requireRole('admin'), async (req, res) => {
+  const h = await db.prepare('SELECT id, estado FROM historias_clinicas WHERE id = ?').get(req.params.id);
+  if (!h) return res.status(404).json({ error: 'Historia no encontrada' });
+  if (h.estado !== 'cerrada') return res.status(400).json({ error: 'La historia no está cerrada' });
+  await db
+    .prepare(
+      `UPDATE historias_clinicas SET estado = 'abierta', fecha_cierre = NULL, cerrada_por = NULL WHERE id = ?`
+    )
+    .run(req.params.id);
+  res.json(await getHistoriaCompleta(req.params.id));
+});
+
 /* Sesión clínica: varios procedimientos CUPS en una atención */
 router.put('/historias/:id/sesion-procedimientos', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const items = req.body?.items || [];
   const tx = db.transaction(async () => {
     await db.prepare('DELETE FROM sesion_procedimientos WHERE historia_id = ?').run(req.params.id);
     const ins = await db.prepare(
       `INSERT INTO sesion_procedimientos
-       (historia_id, cups_codigo, descripcion, diente, cantidad, paquete_id, valor_unitario, orden)
-       VALUES (?,?,?,?,?,?,?,?)`
+       (historia_id, cups_codigo, descripcion, diente, cantidad, paquete_id, valor_unitario, numero_autorizacion, orden)
+       VALUES (?,?,?,?,?,?,?,?,?)`
     );
     const getTarifa = await loadTarifaFn();
     for (const [idx, it] of items.entries()) {
       if (!it.cups_codigo) continue;
+      const autorizacion = String(it.numero_autorizacion || '').trim();
+      if (!autorizacion) throw new Error('FALTA_AUTORIZACION');
       const valor =
         it.valor_unitario != null ? Number(it.valor_unitario) : getTarifa(it.cups_codigo);
       await ins.run(
@@ -1117,25 +1601,44 @@ router.put('/historias/:id/sesion-procedimientos', async (req, res) => {
         Number(it.cantidad) || 1,
         it.paquete_id || null,
         valor,
+        autorizacion,
         it.orden != null ? Number(it.orden) : idx
       );
     }
   });
-  await tx();
+  try {
+    await tx();
+  } catch (e) {
+    if (e.message === 'FALTA_AUTORIZACION') {
+      return res.status(400).json({ error: 'Cada procedimiento de la sesión debe tener número de autorización' });
+    }
+    throw e;
+  }
   res.json(await getHistoriaCompleta(req.params.id));
 });
 
 router.post('/historias/:id/sesion-procedimientos/paquete/:paqueteId', async (req, res) => {
+  const check = await assertHistoriaEditable(req.params.id);
+  if (!check.ok) return res.status(check.status).json({ error: check.error });
   const paquete = await getPaquete(req.params.paqueteId);
   if (!paquete) return res.status(404).json({ error: 'Paquete no encontrado' });
+  const historiaAut = await db
+    .prepare('SELECT numero_autorizacion FROM historias_clinicas WHERE id = ?')
+    .get(req.params.id);
+  const autorizacion = String(historiaAut?.numero_autorizacion || '').trim();
+  if (!autorizacion) {
+    return res.status(400).json({
+      error: 'Registre el número de autorización en la historia clínica antes de agregar el paquete'
+    });
+  }
   const maxRow = await db
     .prepare('SELECT COALESCE(MAX(orden), -1) AS m FROM sesion_procedimientos WHERE historia_id = ?')
     .get(req.params.id);
   const maxOrden = Number(maxRow?.m ?? -1) + 1;
   const ins = await db.prepare(
     `INSERT INTO sesion_procedimientos
-     (historia_id, cups_codigo, descripcion, diente, cantidad, paquete_id, valor_unitario, orden)
-     VALUES (?,?,?,?,?,?,?,?)`
+     (historia_id, cups_codigo, descripcion, diente, cantidad, paquete_id, valor_unitario, numero_autorizacion, orden)
+     VALUES (?,?,?,?,?,?,?,?,?)`
   );
   const getTarifa = await loadTarifaFn();
   const tx = db.transaction(async () => {
@@ -1149,6 +1652,7 @@ router.post('/historias/:id/sesion-procedimientos/paquete/:paqueteId', async (re
         it.cantidad || 1,
         paquete.id,
         valor,
+        autorizacion,
         maxOrden + idx
       );
     }
@@ -1252,19 +1756,41 @@ router.put('/paquetes/:id', async (req, res) => {
 });
 
 /* ---------- Facturación ---------- */
+function formatFacturaNumero(prefijo, consecutivo) {
+  return `${prefijo || 'FEV'}-${String(consecutivo).padStart(5, '0')}`;
+}
+
+async function guardarFacturaConsecutivo(consecutivo) {
+  await db.prepare(
+    `INSERT INTO configuracion (clave, valor) VALUES ('factura_consecutivo', ?)
+     ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor`
+  ).run(String(consecutivo));
+}
+
 async function nextFacturaNumero() {
   const cfg = Object.fromEntries(
     (await db.prepare('SELECT clave, valor FROM configuracion').all()).map((r) => [r.clave, r.valor])
   );
   const prefijo = cfg.factura_prefijo || 'FEV';
   const consecutivo = Number(cfg.factura_consecutivo || 1);
-  const numero = `${prefijo}-${String(consecutivo).padStart(5, '0')}`;
-  await db.prepare(
-    `INSERT INTO configuracion (clave, valor) VALUES ('factura_consecutivo', ?)
-     ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor`
-  ).run(String(consecutivo + 1));
+  const numero = formatFacturaNumero(prefijo, consecutivo);
+  await guardarFacturaConsecutivo(consecutivo + 1);
   return numero;
 }
+
+router.put('/facturas/consecutivo', async (req, res) => {
+  const n = Number(req.body?.consecutivo);
+  if (!Number.isInteger(n) || n < 1 || n > 999999999) {
+    return res.status(400).json({ error: 'Indique un consecutivo entero mayor que cero' });
+  }
+  await guardarFacturaConsecutivo(n);
+  const prefijoRow = await db.prepare("SELECT valor FROM configuracion WHERE clave = 'factura_prefijo'").get();
+  const prefijo = prefijoRow?.valor || 'FEV';
+  res.json({
+    factura_consecutivo: String(n),
+    proxima: formatFacturaNumero(prefijo, n)
+  });
+});
 
 router.get('/facturas', async (req, res) => {
   const { paciente_id, historia_id } = req.query;
@@ -1400,6 +1926,19 @@ router.post('/facturas/desde-historia/:historiaId', async (req, res) => {
   res.status(201).json(f);
 });
 
+async function documentoMedicoHistoria(historiaId) {
+  const row = await db
+    .prepare(
+      `SELECT e.documento_identificacion
+       FROM historias_clinicas h
+       JOIN especialistas e ON e.id = h.especialista_id
+       WHERE h.id = ?`
+    )
+    .get(historiaId);
+  const doc = String(row?.documento_identificacion || '').trim();
+  return doc || null;
+}
+
 /* ---------- RIPS ---------- */
 router.post('/rips/generar', async (req, res) => {
   const { historia_ids = [], numFactura = null, tipoNota = null, numNota = null, factura_id = null } =
@@ -1442,6 +1981,7 @@ router.post('/rips/generar', async (req, res) => {
         }
       }
     }
+    historia.especialista_documento = await documentoMedicoHistoria(historia.id);
     registros.push({
       paciente,
       historia,
@@ -1454,13 +1994,18 @@ router.post('/rips/generar', async (req, res) => {
     });
   }
 
+  const cupsTipos = Object.fromEntries(
+    (await db.prepare('SELECT codigo, tipo FROM cups_tarifas').all()).map((r) => [r.codigo, r.tipo])
+  );
   const json = generarRips({
     prestadorNit,
+    codPrestador: cfg.prestador_codigo || null,
     numFactura: facturaNumero,
     tipoNota,
     numNota,
     registros,
-    getTarifa
+    getTarifa,
+    cupsTipos
   });
 
   const info = await db
@@ -1470,6 +2015,55 @@ router.post('/rips/generar', async (req, res) => {
     .run(facturaNumero, JSON.stringify(json), JSON.stringify(historia_ids));
 
   res.json({ id: info.lastInsertRowid, rips: json });
+});
+
+router.post('/rips/factura-cups', async (req, res) => {
+  const { historia_ids = [], numFactura = null } = req.body || {};
+  if (!historia_ids.length) return res.status(400).json({ error: 'historia_ids requerido' });
+
+  const cfg = Object.fromEntries(
+    (await db.prepare('SELECT clave, valor FROM configuracion').all()).map((r) => [r.clave, r.valor])
+  );
+  const getTarifa = await loadTarifaFn();
+  const registros = [];
+  let facturaNumero = String(numFactura || '').trim();
+
+  for (const hid of historia_ids) {
+    const historia = await getHistoriaCompleta(hid);
+    if (!historia) return res.status(404).json({ error: `Historia ${hid} no encontrada` });
+    const paciente = await db.prepare('SELECT * FROM pacientes WHERE id = ?').get(historia.paciente_id);
+    if (!facturaNumero) {
+      const ultima = await db
+        .prepare('SELECT numero FROM facturas WHERE historia_id = ? ORDER BY id DESC LIMIT 1')
+        .get(hid);
+      if (ultima?.numero) facturaNumero = ultima.numero;
+    }
+    historia.especialista_documento = await documentoMedicoHistoria(historia.id);
+    registros.push({
+      paciente,
+      historia,
+      dientes: historia.dientes,
+      incapacidades: historia.incapacidades
+    });
+  }
+
+  const cupsTipos = Object.fromEntries(
+    (await db.prepare('SELECT codigo, tipo FROM cups_tarifas').all()).map((r) => [r.codigo, r.tipo])
+  );
+
+  try {
+    const json = generarFacturaCups({
+      prestadorNit: cfg.prestador_nit || '',
+      codPrestador: cfg.prestador_codigo || '',
+      numFactura: facturaNumero,
+      registros,
+      getTarifa,
+      cupsTipos
+    });
+    res.json({ rips: json });
+  } catch (e) {
+    res.status(400).json({ error: e.message || 'No se pudo generar la factura CUPS' });
+  }
 });
 
 router.get('/rips/:id', async (req, res) => {

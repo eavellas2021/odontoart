@@ -217,7 +217,9 @@ async function applyMigrations() {
     ['agenda_slots', 'duracion_min', 'duracion_min INT NOT NULL DEFAULT 30'],
     ['citas', 'tipo_atencion', 'tipo_atencion VARCHAR(32) NULL'],
     ['citas', 'duracion_min', 'duracion_min INT NULL'],
-    ['sesion_procedimientos', 'numero_autorizacion', 'numero_autorizacion VARCHAR(64) NULL']
+    ['sesion_procedimientos', 'numero_autorizacion', 'numero_autorizacion VARCHAR(64) NULL'],
+    ['rips_exportaciones', 'estado', "estado VARCHAR(16) NOT NULL DEFAULT 'generado'"],
+    ['especialidades', 'codigo', 'codigo VARCHAR(16) NULL']
   ];
   for (const [table, column, ddl] of adds) {
     if (!(await columnExists(table, column))) {
@@ -272,6 +274,7 @@ async function seedEspecialidades() {
       CREATE TABLE especialidades (
         id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         nombre VARCHAR(120) NOT NULL,
+        codigo VARCHAR(16) NULL,
         activo TINYINT(1) NOT NULL DEFAULT 1,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

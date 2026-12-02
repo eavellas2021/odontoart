@@ -2,6 +2,18 @@ import { randomUUID } from 'crypto';
 import db from './db.js';
 import { authRequired } from './auth.js';
 import { generarConsentimientoPdf } from './consentPdf.js';
+import { lanHttpBases } from './lan.js';
+import { ESPECIALIDADES } from './catalogs.js';
+import {
+  PLANTILLAS_NATIVAS,
+  parseCustomMap,
+  plantillaNativaPorClave,
+  claveNativaDeEspecialidad,
+  resolverContenidoYTitulo
+} from './data/consentPlantillas.js';
+
+const CUSTOM_KEY = 'consentimiento_plantillas_custom';
+const PORT = Number(process.env.PORT || 3001);
 
 async function getConfigMap() {
   const rows = await db.prepare('SELECT clave, valor FROM configuracion').all();
@@ -64,6 +76,75 @@ async function toPdfPayload(row) {
   };
 }
 
+async function getCustomMap() {
+  const row = await db.prepare('SELECT valor FROM configuracion WHERE clave = ?').get(CUSTOM_KEY);
+  return parseCustomMap(row?.valor);
+}
+
+async function saveCustomMap(map) {
+  await db
+    .prepare(
+      `INSERT INTO configuracion (clave, valor) VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE valor = VALUES(valor)`
+    )
+    .run(CUSTOM_KEY, JSON.stringify(map));
+}
+
+async function listadoPlantillas(customMap) {
+  const nativas = PLANTILLAS_NATIVAS.map((p) => ({
+    ...p,
+    contenido: plantillaNativaPorClave(p.clave)?.contenido || ''
+  }));
+  const personalizadas = Object.entries(customMap || {}).map(([especialidad, v]) => ({
+    clave: `custom:${especialidad}`,
+    especialidad,
+    titulo: v.titulo || `Consentimiento — ${especialidad}`,
+    contenido: v.contenido || '',
+    nativa: false
+  }));
+  const cubiertas = new Set([
+    ...nativas.map((p) => p.especialidad),
+    ...personalizadas.map((p) => p.especialidad)
+  ]);
+  const filas = await db.prepare('SELECT nombre FROM especialidades WHERE activo = 1 ORDER BY nombre').all();
+  const nombres = filas.length ? filas.map((r) => r.nombre) : ESPECIALIDADES;
+  const sinPlantilla = nombres.filter((e) => {
+    if (cubiertas.has(e)) return false;
+    if (claveNativaDeEspecialidad(e)) return false;
+    return true;
+  });
+  return { nativas, personalizadas, sinPlantilla };
+}
+
+export async function listarPlantillasConsentimiento(_req, res) {
+  res.json(await listadoPlantillas(await getCustomMap()));
+}
+
+export async function guardarPlantillaConsentimiento(req, res) {
+  const b = req.body || {};
+  const especialidad = String(b.especialidad || '').trim();
+  const contenido = String(b.contenido || '').trim();
+  const titulo = String(b.titulo || '').trim() || `Consentimiento — ${especialidad}`;
+  if (!especialidad || !contenido) {
+    return res.status(400).json({ error: 'especialidad y contenido son obligatorios' });
+  }
+  const map = await getCustomMap();
+  map[especialidad] = { titulo, contenido };
+  await saveCustomMap(map);
+  res.json(await listadoPlantillas(map));
+}
+
+export async function borrarPlantillaConsentimiento(req, res) {
+  const especialidad = String(req.query.especialidad || req.body?.especialidad || '').trim();
+  if (!especialidad) {
+    return res.status(400).json({ error: 'especialidad requerida' });
+  }
+  const map = await getCustomMap();
+  delete map[especialidad];
+  await saveCustomMap(map);
+  res.json(await listadoPlantillas(map));
+}
+
 /** Rutas públicas (tablet/celular sin login) + protegidas */
 export function registerConsentimientoRoutes(router) {
   // ---- Público: firmar en tablet ----
@@ -92,7 +173,8 @@ export function registerConsentimientoRoutes(router) {
         nombres: row.esp_nombres,
         apellidos: row.esp_apellidos,
         especialidad: row.especialidad,
-        tiene_firma: !!(row.firma_especialista_snapshot || row.firma_digital)
+        tiene_firma: !!(row.firma_especialista_snapshot || row.firma_digital),
+        firma: row.firma_especialista_snapshot || row.firma_digital || null
       },
       prestador: {
         nombre: cfg.prestador_nombre,
@@ -155,10 +237,29 @@ export function registerConsentimientoRoutes(router) {
     }
   });
 
-  // ---- Protegidas ----
+  // IPs LAN para que el celular en Wi‑Fi abra el módulo de firma (sin menú clínico).
+  router.get('/firma-lan', authRequired, async (_req, res) => {
+    const urls = lanHttpBases(PORT);
+    res.json({
+      port: PORT,
+      urls,
+      preferred: urls[0] || `http://localhost:${PORT}`,
+      nota:
+        'En el celular/tablet conectado al Wi‑Fi del consultorio abra la URL con la IP del PC del servidor (cable). No use localhost.'
+    });
+  });
+
+  router.get('/plantillas-consentimiento', authRequired, listarPlantillasConsentimiento);
+  router.post('/plantillas-consentimiento', authRequired, guardarPlantillaConsentimiento);
+  router.delete('/plantillas-consentimiento', authRequired, borrarPlantillaConsentimiento);
+  router.get('/consentimientos/plantillas', authRequired, listarPlantillasConsentimiento);
+  router.put('/consentimientos/plantillas', authRequired, guardarPlantillaConsentimiento);
+  router.delete('/consentimientos/plantillas', authRequired, borrarPlantillaConsentimiento);
+
+  // ---- Protegidas (listado y alta de documentos) ----
   router.get('/consentimientos', authRequired, async (req, res) => {
     const { paciente_id, estado } = req.query;
-    let sql = `SELECT c.id, c.titulo, c.procedimiento, c.estado, c.token, c.fecha_creacion, c.fecha_firma,
+    let sql = `SELECT c.id, c.titulo, c.procedimiento, c.especialidad, c.estado, c.token, c.fecha_creacion, c.fecha_firma,
         p.nombres || ' ' || p.apellidos AS paciente_nombre,
         p.numero_identificacion,
         e.nombres || ' ' || e.apellidos AS especialista_nombre
@@ -179,7 +280,7 @@ export function registerConsentimientoRoutes(router) {
     res.json(await db.prepare(sql).all(...params));
   });
 
-  router.get('/consentimientos/:id', authRequired, async (req, res) => {
+  router.get('/consentimientos/:id(\\d+)', authRequired, async (req, res) => {
     const row = await getConsentimientoDetalle(req.params.id, false);
     if (!row) return res.status(404).json({ error: 'No encontrado' });
     res.json(row);
@@ -201,21 +302,40 @@ export function registerConsentimientoRoutes(router) {
     if (!pac) return res.status(404).json({ error: 'Paciente no encontrado' });
 
     const cfg = await getConfigMap();
-    const contenido = b.contenido || cfg.consentimiento_plantilla || '';
-    const titulo = b.titulo || 'Consentimiento informado odontológico';
+    const customMap = await getCustomMap();
+    const resuelto = resolverContenidoYTitulo({
+      especialidad: b.especialidad || esp.especialidad || '',
+      contenidoManual: b.contenido,
+      tituloManual: b.titulo,
+      customMap,
+      plantillaGeneral: cfg.consentimiento_plantilla || '',
+      prestadorNombre: cfg.prestador_nombre,
+      procedimiento: b.procedimiento,
+      clavePlantilla: b.plantilla_clave
+    });
+    if (!String(resuelto.contenido || '').trim()) {
+      return res.status(400).json({
+        error:
+          'No hay texto de consentimiento. Elija una plantilla nativa, cree una personalizada o pegue el contenido.'
+      });
+    }
+    const contenido = resuelto.contenido;
+    const titulo = resuelto.titulo;
     const token = randomUUID().replace(/-/g, '');
+    const especialidad = b.especialidad || esp.especialidad || null;
 
     const info = await db
       .prepare(
         `INSERT INTO consentimientos
-         (paciente_id, especialista_id, historia_id, titulo, procedimiento, contenido, token,
+         (paciente_id, especialista_id, historia_id, especialidad, titulo, procedimiento, contenido, token,
           firma_especialista_snapshot, creado_por)
-         VALUES (?,?,?,?,?,?,?,?,?)`
+         VALUES (?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         b.paciente_id,
         b.especialista_id,
         b.historia_id || null,
+        especialidad,
         titulo,
         b.procedimiento,
         contenido,
@@ -227,14 +347,76 @@ export function registerConsentimientoRoutes(router) {
     res.status(201).json(await getConsentimientoDetalle(info.lastInsertRowid, false));
   });
 
-  router.post('/consentimientos/:id/anular', authRequired, async (req, res) => {
+  router.post('/consentimientos/lote', authRequired, async (req, res) => {
+    const b = req.body || {};
+    if (!b.paciente_id || !b.especialista_id || !Array.isArray(b.items) || !b.items.length) {
+      return res.status(400).json({ error: 'paciente_id, especialista_id e items[] son obligatorios' });
+    }
+    const esp = await db.prepare('SELECT * FROM especialistas WHERE id = ?').get(b.especialista_id);
+    if (!esp) return res.status(404).json({ error: 'Especialista no encontrado' });
+    if (!esp.firma_digital) {
+      return res.status(400).json({
+        error: 'El odontólogo no tiene firma digital cargada. Cárguela en Agenda → Especialistas.'
+      });
+    }
+    const pac = await db.prepare('SELECT id FROM pacientes WHERE id = ?').get(b.paciente_id);
+    if (!pac) return res.status(404).json({ error: 'Paciente no encontrado' });
+
+    const cfg = await getConfigMap();
+    const customMap = await getCustomMap();
+    const especialidad = b.especialidad || esp.especialidad || null;
+    const creados = [];
+
+    for (const item of b.items) {
+      if (!item.procedimiento) continue;
+      const resuelto = resolverContenidoYTitulo({
+        especialidad: item.especialidad || especialidad || '',
+        contenidoManual: item.contenido || b.contenido,
+        tituloManual: item.titulo || b.titulo,
+        customMap,
+        plantillaGeneral: cfg.consentimiento_plantilla || '',
+        prestadorNombre: cfg.prestador_nombre,
+        procedimiento: item.procedimiento,
+        clavePlantilla: b.plantilla_clave
+      });
+      if (!String(resuelto.contenido || '').trim()) continue;
+      const token = randomUUID().replace(/-/g, '');
+      const info = await db
+        .prepare(
+          `INSERT INTO consentimientos
+           (paciente_id, especialista_id, historia_id, especialidad, titulo, procedimiento, contenido, token,
+            firma_especialista_snapshot, creado_por)
+           VALUES (?,?,?,?,?,?,?,?,?,?)`
+        )
+        .run(
+          b.paciente_id,
+          b.especialista_id,
+          b.historia_id || null,
+          item.especialidad || especialidad,
+          item.titulo || resuelto.titulo,
+          item.procedimiento,
+          item.contenido || resuelto.contenido,
+          token,
+          esp.firma_digital,
+          req.user?.id || null
+        );
+      creados.push(await getConsentimientoDetalle(info.lastInsertRowid, false));
+    }
+
+    if (!creados.length) {
+      return res.status(400).json({ error: 'Ningún procedimiento válido en items' });
+    }
+    res.status(201).json(creados);
+  });
+
+  router.post('/consentimientos/:id(\\d+)/anular', authRequired, async (req, res) => {
     const row = await db.prepare('SELECT * FROM consentimientos WHERE id = ?').get(req.params.id);
     if (!row) return res.status(404).json({ error: 'No encontrado' });
     await db.prepare(`UPDATE consentimientos SET estado = 'anulado' WHERE id = ?`).run(req.params.id);
     res.json(await getConsentimientoDetalle(req.params.id, false));
   });
 
-  router.get('/consentimientos/:id/pdf', authRequired, async (req, res) => {
+  router.get('/consentimientos/:id(\\d+)/pdf', authRequired, async (req, res) => {
     const row = await getConsentimientoDetalle(req.params.id, false);
     if (!row) return res.status(404).json({ error: 'No encontrado' });
     try {

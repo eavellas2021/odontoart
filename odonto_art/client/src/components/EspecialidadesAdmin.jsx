@@ -4,8 +4,10 @@ import { api } from '../api';
 export default function EspecialidadesAdmin({ onChange }) {
   const [rows, setRows] = useState([]);
   const [nombre, setNombre] = useState('');
+  const [codigo, setCodigo] = useState('');
   const [editId, setEditId] = useState(null);
   const [editNombre, setEditNombre] = useState('');
+  const [editCodigo, setEditCodigo] = useState('');
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
 
@@ -24,8 +26,9 @@ export default function EspecialidadesAdmin({ onChange }) {
     setErr('');
     setMsg('');
     try {
-      await api.post('/especialidades', { nombre });
+      await api.post('/especialidades', { nombre, codigo });
       setNombre('');
+      setCodigo('');
       setMsg('Especialidad creada');
       await load();
     } catch (ex) {
@@ -37,7 +40,11 @@ export default function EspecialidadesAdmin({ onChange }) {
     setErr('');
     setMsg('');
     try {
-      await api.put(`/especialidades/${row.id}`, { nombre: editNombre, activo: row.activo ? 1 : 0 });
+      await api.put(`/especialidades/${row.id}`, {
+        nombre: editNombre,
+        codigo: editCodigo,
+        activo: row.activo ? 1 : 0
+      });
       setEditId(null);
       setMsg('Especialidad actualizada');
       await load();
@@ -76,6 +83,15 @@ export default function EspecialidadesAdmin({ onChange }) {
             placeholder="Nombre de la especialidad"
           />
         </div>
+        <div className="field">
+          <label>Código</label>
+          <input
+            value={codigo}
+            onChange={(e) => setCodigo(e.target.value)}
+            placeholder="343"
+            maxLength={16}
+          />
+        </div>
         <div className="actions">
           <button className="btn btn-primary" type="submit">Crear</button>
         </div>
@@ -85,6 +101,7 @@ export default function EspecialidadesAdmin({ onChange }) {
           <thead>
             <tr>
               <th>Especialidad</th>
+              <th>Código</th>
               <th>Estado</th>
               <th></th>
             </tr>
@@ -97,6 +114,19 @@ export default function EspecialidadesAdmin({ onChange }) {
                     <input value={editNombre} onChange={(e) => setEditNombre(e.target.value)} />
                   ) : (
                     r.nombre
+                  )}
+                </td>
+                <td>
+                  {editId === r.id ? (
+                    <input
+                      value={editCodigo}
+                      onChange={(e) => setEditCodigo(e.target.value)}
+                      placeholder="343"
+                      maxLength={16}
+                      style={{ width: 90 }}
+                    />
+                  ) : (
+                    r.codigo || '—'
                   )}
                 </td>
                 <td>{r.activo ? 'Visible' : 'Oculta'}</td>
@@ -118,6 +148,7 @@ export default function EspecialidadesAdmin({ onChange }) {
                         onClick={() => {
                           setEditId(r.id);
                           setEditNombre(r.nombre);
+                          setEditCodigo(r.codigo || '');
                         }}
                       >
                         Editar
@@ -132,7 +163,7 @@ export default function EspecialidadesAdmin({ onChange }) {
             ))}
             {!rows.length && (
               <tr>
-                <td colSpan={3} className="muted">Sin especialidades</td>
+                <td colSpan={4} className="muted">Sin especialidades</td>
               </tr>
             )}
           </tbody>

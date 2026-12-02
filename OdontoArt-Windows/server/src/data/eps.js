@@ -32,6 +32,6 @@ export const EPS_LIST = [
   { codigo: 'RES001', nombre: 'RÉGIMEN ESPECIAL / FUERZAS MILITARES' },
   { codigo: 'RES002', nombre: 'RÉGIMEN ESPECIAL / POLICÍA NACIONAL' },
   { codigo: 'RES003', nombre: 'MAGISTERIO' },
-  { codigo: 'RES004', nombre: 'UNIVERSIDADES PÚBLICAS' },
+  { codigo: 'RES004', nombre: 'FOMAG' },
   { codigo: 'PART01', nombre: 'PARTICULAR / PAGO DIRECTO' }
 ];

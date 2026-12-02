@@ -82,16 +82,39 @@ function PrintTooth({ n, data }) {
   );
 }
 
-function OdontogramPrintGraphic({ tipo, dientesCatalogo, dientes }) {
-  if (!dientesCatalogo?.length) return null;
+function esArcadaSuperior(n) {
+  const s = String(n);
+  return s.startsWith('1') || s.startsWith('2') || s.startsWith('5') || s.startsWith('6');
+}
+
+function dientesGraficos(catalogo, registros) {
   const map = {};
-  for (const d of dientes || []) map[d.numero_diente] = d;
-  const superior = dientesCatalogo.filter(
-    (n) => n.startsWith('1') || n.startsWith('2') || n.startsWith('5') || n.startsWith('6')
-  );
-  const inferior = dientesCatalogo.filter(
-    (n) => n.startsWith('3') || n.startsWith('4') || n.startsWith('7') || n.startsWith('8')
-  );
+  for (const d of registros || []) {
+    if (d?.numero_diente == null || d.numero_diente === '') continue;
+    map[String(d.numero_diente)] = d;
+  }
+  const vistos = new Set();
+  const lista = [];
+  for (const n of catalogo || []) {
+    const key = String(n);
+    if (!map[key] || vistos.has(key)) continue;
+    vistos.add(key);
+    lista.push(key);
+  }
+  for (const key of Object.keys(map)) {
+    if (vistos.has(key)) continue;
+    lista.push(key);
+  }
+  return {
+    map,
+    superior: lista.filter(esArcadaSuperior),
+    inferior: lista.filter((n) => !esArcadaSuperior(n))
+  };
+}
+
+function OdontogramPrintGraphic({ tipo, dientesCatalogo, dientes }) {
+  const { map, superior, inferior } = dientesGraficos(dientesCatalogo, dientes);
+  if (!superior.length && !inferior.length) return null;
   const tipoLabel =
     tipo === 'nino'
       ? 'Dentición temporal (FDI)'
@@ -101,59 +124,69 @@ function OdontogramPrintGraphic({ tipo, dientesCatalogo, dientes }) {
   return (
     <div className="print-odontograma">
       <p className="print-odontograma-tipo">{tipoLabel}</p>
-      <div className="print-arcada">
-        {superior.map((n) => (
-          <PrintTooth key={n} n={n} data={map[n]} />
-        ))}
-      </div>
-      <div className="print-arcada">
-        {inferior.map((n) => (
-          <PrintTooth key={n} n={n} data={map[n]} />
-        ))}
-      </div>
+      {superior.length > 0 && (
+        <div className="print-arcada">
+          {superior.map((n) => (
+            <PrintTooth key={n} n={n} data={map[n]} />
+          ))}
+        </div>
+      )}
+      {inferior.length > 0 && (
+        <div className="print-arcada">
+          {inferior.map((n) => (
+            <PrintTooth key={n} n={n} data={map[n]} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function OdontogramPrintColumns({ dientes }) {
-  if (!dientes?.length) return null;
-  const mid = Math.ceil(dientes.length / 2);
-  const cols = [dientes.slice(0, mid), dientes.slice(mid)];
+function sonda(valores) {
+  return valores.map((x) => (x == null || x === '' ? '·' : x)).join(' ');
+}
+
+function PrintPerioTooth({ n, data }) {
+  const profundidades = [data?.pv_md, data?.pv_c, data?.pv_di, data?.pl_md, data?.pl_c, data?.pl_di]
+    .map((x) => Number(x))
+    .filter((v) => Number.isFinite(v));
+  const max = profundidades.length ? Math.max(...profundidades) : 0;
+  const bg = max >= 5 ? '#f8d4cb' : max >= 4 ? '#fff0c9' : '#ffffff';
   return (
-    <div className="print-odonto-cols">
-      {cols.map((col, i) => (
-        <table key={i} className="print-table">
-          <thead>
-            <tr>
-              <th>Diente</th>
-              <th>Condición</th>
-              <th>Superf.</th>
-              <th>Diagnóstico</th>
-              <th>CIE</th>
-              <th>Trat.</th>
-            </tr>
-          </thead>
-          <tbody>
-            {col.map((d) => (
-              <tr key={d.numero_diente}>
-                <td>{d.numero_diente}</td>
-                <td>{d.condicion || '—'}</td>
-                <td>{d.superficie || '—'}</td>
-                <td>{d.diagnostico || '—'}</td>
-                <td>{d.diagnostico_cie || '—'}</td>
-                <td>{d.tratamiento || '—'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      ))}
+    <div className="print-diente print-perio-diente" style={{ background: bg }}>
+      <span className="num">{n}</span>
+      <span className="cond">V {sonda([data?.pv_md, data?.pv_c, data?.pv_di])}</span>
+      <span className="cond">L {sonda([data?.pl_md, data?.pl_c, data?.pl_di])}</span>
+    </div>
+  );
+}
+
+function PeriodontoPrintGraphic({ dientesCatalogo, dientes }) {
+  const { map, superior, inferior } = dientesGraficos(dientesCatalogo, dientes);
+  if (!superior.length && !inferior.length) return null;
+  return (
+    <div className="print-odontograma">
+      {superior.length > 0 && (
+        <div className="print-arcada">
+          {superior.map((n) => (
+            <PrintPerioTooth key={n} n={n} data={map[n]} />
+          ))}
+        </div>
+      )}
+      {inferior.length > 0 && (
+        <div className="print-arcada">
+          {inferior.map((n) => (
+            <PrintPerioTooth key={n} n={n} data={map[n]} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
 export function PrintHistoria({ config, historia, form, dientes, dientesCatalogo, firma }) {
   return (
-    <article className="print-sheet">
+    <article className="print-sheet print-historia">
       <PrintHeader config={config} titulo="HISTORIA CLÍNICA ODONTOLÓGICA" />
       <PrintPatientBlock historia={historia} />
       {historia?.foto && (
@@ -176,6 +209,9 @@ export function PrintHistoria({ config, historia, form, dientes, dientesCatalogo
             ? form.anamnesis || '—'
             : form.anamnesis?.texto || '—'}
         </p>
+        {(form.enfermedades_contagiosas || []).length > 0 && (
+          <p>Enfermedades de posible contagio: {form.enfermedades_contagiosas.join(', ')}</p>
+        )}
       </section>
       <section className="print-section">
         <h3>Antecedentes</h3>
@@ -204,15 +240,17 @@ export function PrintHistoria({ config, historia, form, dientes, dientesCatalogo
           <p>{form.observaciones}</p>
         </section>
       )}
-      {(dientes?.length > 0 || dientesCatalogo?.length > 0) && (
+      {(dientes || []).some((d) => d?.numero_diente != null && d.numero_diente !== '') && (
         <section className="print-section">
-          <h3>Odontograma / diagnósticos por diente ({odontogramaTipoLabel(form.tipo_odontograma)})</h3>
+          <h3>
+            Odontograma ({odontogramaTipoLabel(form.tipo_odontograma)})
+            {(form.fecha || historia?.fecha) ? ` · ${form.fecha || historia.fecha}` : ''}
+          </h3>
           <OdontogramPrintGraphic
             tipo={form.tipo_odontograma}
             dientesCatalogo={dientesCatalogo}
             dientes={dientes}
           />
-          {(dientes || []).length > 0 && <OdontogramPrintColumns dientes={dientes} />}
         </section>
       )}
       {(historia?.endodoncias || []).length > 0 && (
@@ -232,64 +270,13 @@ export function PrintHistoria({ config, historia, form, dientes, dientesCatalogo
           ))}
         </section>
       )}
-      {(historia?.periodontograma || []).length > 0 && (
+      {(historia?.periodontograma || []).some((d) => d?.numero_diente != null && d.numero_diente !== '') && (
         <section className="print-section">
-          <h3>Periodontograma</h3>
-          <table className="print-table">
-            <thead>
-              <tr>
-                <th>Diente</th>
-                <th>Vest. M-C-D</th>
-                <th>Ling. M-C-D</th>
-                <th>Sangrado</th>
-                <th>Placa</th>
-                <th>Rec.</th>
-                <th>Mov.</th>
-                <th>Furca</th>
-              </tr>
-            </thead>
-            <tbody>
-              {historia.periodontograma.map((d) => (
-                <tr key={d.numero_diente}>
-                  <td>{d.numero_diente}</td>
-                  <td>{[d.pv_md, d.pv_c, d.pv_di].map((x) => x ?? '—').join('-')}</td>
-                  <td>{[d.pl_md, d.pl_c, d.pl_di].map((x) => x ?? '—').join('-')}</td>
-                  <td>{d.sangrado || '—'}</td>
-                  <td>{d.placa || '—'}</td>
-                  <td>{d.recesion ?? '—'}</td>
-                  <td>{d.movilidad ?? '—'}</td>
-                  <td>{d.furca ?? '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      )}
-      {(historia?.sesion_procedimientos || []).length > 0 && (
-        <section className="print-section">
-          <h3>Procedimientos de la sesión clínica</h3>
-          <table className="print-table">
-            <thead>
-              <tr>
-                <th>CUPS</th>
-                <th>Descripción</th>
-                <th>Diente</th>
-                <th>Cant.</th>
-                <th>Autorización</th>
-              </tr>
-            </thead>
-            <tbody>
-              {historia.sesion_procedimientos.map((it) => (
-                <tr key={it.id}>
-                  <td>{it.cups_codigo}</td>
-                  <td>{it.descripcion}</td>
-                  <td>{it.diente || '—'}</td>
-                  <td>{it.cantidad}</td>
-                  <td>{it.numero_autorizacion || historia?.numero_autorizacion || '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <h3>Periodontograma{(form.fecha || historia?.fecha) ? ` · ${form.fecha || historia.fecha}` : ''}</h3>
+          <PeriodontoPrintGraphic
+            dientesCatalogo={dientesCatalogo}
+            dientes={historia.periodontograma}
+          />
         </section>
       )}
       {historia?.firma_paciente_hc && (

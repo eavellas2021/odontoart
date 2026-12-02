@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import { CUPS_ODONTOLOGIA } from './data/cups.js';
 import { CIE10 } from './data/cie10.js';
 import { ESPECIALIDADES } from './catalogs.js';
+import { syncCupsFromExcel, seedMedicamentos } from './importCatalogs.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '../.env') });
@@ -44,7 +45,12 @@ const CONFIG_DEFAULTS = [
   ['prestador_logo', ''],
   ['rips_version', 'Res.948/2026'],
   ['factura_prefijo', 'FEV'],
-  ['factura_consecutivo', '1']
+  ['factura_consecutivo', '1'],
+  ['agenda_duracion_valoracion', '30'],
+  ['agenda_duracion_control', '20'],
+  ['agenda_duracion_procedimiento', '60'],
+  ['agenda_duracion_urgencia', '45'],
+  ['agenda_duracion_cirugia', '90']
 ];
 
 export const mysqlConfig = {
@@ -174,6 +180,168 @@ async function applySchema() {
   } finally {
     conn.release();
   }
+  await applyMigrations();
+}
+
+async function columnExists(table, column) {
+  const rows = await query(
+    `SELECT COUNT(*) AS c
+     FROM information_schema.columns
+     WHERE table_schema = ? AND table_name = ? AND column_name = ?`,
+    [MYSQL_DATABASE, table, column]
+  );
+  return Number(rows[0]?.c || 0) > 0;
+}
+
+async function applyMigrations() {
+  const adds = [
+    ['citas', 'fecha_recordatorio', 'fecha_recordatorio DATE NULL'],
+    ['citas', 'recordatorio_enviado', 'recordatorio_enviado TINYINT(1) NOT NULL DEFAULT 0'],
+    ['historias_clinicas', 'anamnesis', 'anamnesis LONGTEXT NULL'],
+    ['historias_clinicas', 'diagnostico', 'diagnostico TEXT NULL'],
+    ['historias_clinicas', 'diagnostico_cie', 'diagnostico_cie VARCHAR(16) NULL'],
+    ['historias_clinicas', 'numero_autorizacion', 'numero_autorizacion VARCHAR(64) NULL'],
+    ['historias_clinicas', 'estado', "estado VARCHAR(16) NOT NULL DEFAULT 'abierta'"],
+    ['historias_clinicas', 'fecha_cierre', 'fecha_cierre DATETIME NULL'],
+    ['historias_clinicas', 'cerrada_por', 'cerrada_por INT NULL'],
+    ['historias_clinicas', 'firma_paciente_hc', 'firma_paciente_hc LONGTEXT NULL'],
+    ['historias_clinicas', 'firma_paciente_token', 'firma_paciente_token VARCHAR(64) NULL'],
+    ['historias_clinicas', 'firma_paciente_fecha', 'firma_paciente_fecha DATETIME NULL'],
+    ['consentimientos', 'especialidad', 'especialidad VARCHAR(120) NULL'],
+    ['medicamentos', 'posologia_sugerida', 'posologia_sugerida VARCHAR(255) NULL'],
+    ['medicamentos', 'cantidad_sugerida', 'cantidad_sugerida INT NULL'],
+    ['ordenes_laboratorio', 'lectura', 'lectura LONGTEXT NULL'],
+    ['ordenes_laboratorio', 'impresion_diagnostica', 'impresion_diagnostica LONGTEXT NULL'],
+    ['agenda_slots', 'hora_fin', 'hora_fin CHAR(5) NULL'],
+    ['agenda_slots', 'tipo_atencion', "tipo_atencion VARCHAR(32) NOT NULL DEFAULT 'consulta'"],
+    ['agenda_slots', 'duracion_min', 'duracion_min INT NOT NULL DEFAULT 30'],
+    ['citas', 'tipo_atencion', 'tipo_atencion VARCHAR(32) NULL'],
+    ['citas', 'duracion_min', 'duracion_min INT NULL'],
+    ['sesion_procedimientos', 'numero_autorizacion', 'numero_autorizacion VARCHAR(64) NULL']
+  ];
+  for (const [table, column, ddl] of adds) {
+    if (!(await columnExists(table, column))) {
+      await exec(`ALTER TABLE \`${table}\` ADD COLUMN ${ddl}`);
+    }
+  }
+
+  const tables = await listTables();
+  if (!tables.includes('contrareferencias')) {
+    await exec(`
+      CREATE TABLE contrareferencias (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        historia_id INT NOT NULL,
+        referencia_id INT NULL,
+        fecha DATE NOT NULL,
+        especialidad_origen VARCHAR(120) NOT NULL,
+        resumen_atencion TEXT NOT NULL,
+        diagnostico TEXT NULL,
+        diagnostico_cie VARCHAR(16) NULL,
+        tratamiento_realizado TEXT NULL,
+        recomendaciones TEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT fk_contra_historia FOREIGN KEY (historia_id) REFERENCES historias_clinicas(id) ON DELETE CASCADE,
+        CONSTRAINT fk_contra_referencia FOREIGN KEY (referencia_id) REFERENCES remisiones(id) ON DELETE SET NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  }
+
+  if (!tables.includes('medicamentos')) {
+    await exec(`
+      CREATE TABLE medicamentos (
+        codigo VARCHAR(32) NOT NULL PRIMARY KEY,
+        nombre VARCHAR(255) NOT NULL,
+        presentacion VARCHAR(160) NOT NULL,
+        posologia_sugerida VARCHAR(255) NULL,
+        cantidad_sugerida INT NULL,
+        activo TINYINT(1) NOT NULL DEFAULT 1,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  }
+
+  await seedEspecialidades();
+  await ensureCheckTipoOdontograma();
+  await ensureCitaEstados();
+}
+
+async function seedEspecialidades() {
+  const tables = new Set((await listTables()).map((t) => String(t).toLowerCase()));
+  if (!tables.has('especialidades')) {
+    await exec(`
+      CREATE TABLE especialidades (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        nombre VARCHAR(120) NOT NULL,
+        activo TINYINT(1) NOT NULL DEFAULT 1,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_especialidades_nombre (nombre)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  }
+  const ins = statement('INSERT IGNORE INTO especialidades (nombre, activo) VALUES (?, 1)');
+  for (const nombre of ESPECIALIDADES) {
+    await ins.run(nombre);
+  }
+  const copias = [
+    ['especialistas', 'especialidad'],
+    ['remisiones', 'especialidad_destino'],
+    ['contrareferencias', 'especialidad_origen'],
+    ['consentimientos', 'especialidad']
+  ];
+  const actuales = new Set((await listTables()).map((t) => String(t).toLowerCase()));
+  for (const [table, column] of copias) {
+    if (!actuales.has(table)) continue;
+    await exec(
+      `INSERT IGNORE INTO especialidades (nombre)
+       SELECT DISTINCT TRIM(\`${column}\`) FROM \`${table}\`
+       WHERE \`${column}\` IS NOT NULL AND TRIM(\`${column}\`) <> ''`
+    );
+  }
+}
+
+async function ensureCheckTipoOdontograma() {
+  const rows = await query(
+    `SELECT CHECK_CLAUSE AS clause
+     FROM information_schema.CHECK_CONSTRAINTS
+     WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME = 'chk_tipo_odontograma'`,
+    [MYSQL_DATABASE]
+  );
+  const clause = String(rows[0]?.clause || rows[0]?.CHECK_CLAUSE || '');
+  if (clause.includes('adolescente')) return;
+  if (rows.length) {
+    await exec('ALTER TABLE historias_clinicas DROP CHECK chk_tipo_odontograma');
+  }
+  await exec(
+    `ALTER TABLE historias_clinicas
+     ADD CONSTRAINT chk_tipo_odontograma
+     CHECK (tipo_odontograma IN ('adulto','nino','adolescente'))`
+  );
+}
+
+async function ensureCitaEstados() {
+  await exec(`UPDATE citas SET estado = 'completada' WHERE estado = 'cumplida'`);
+  const rows = await query(
+    `SELECT CHECK_CLAUSE AS clause
+     FROM information_schema.CHECK_CONSTRAINTS
+     WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME = 'chk_cita_estado'`,
+    [MYSQL_DATABASE]
+  );
+  const clause = String(rows[0]?.clause || rows[0]?.CHECK_CLAUSE || '');
+  if (clause.includes('sala_espera') && clause.includes('reprogramada') && clause.includes('en_consultorio')) {
+    return;
+  }
+  if (rows.length) {
+    await exec('ALTER TABLE citas DROP CHECK chk_cita_estado');
+  }
+  await exec(
+    `ALTER TABLE citas
+     ADD CONSTRAINT chk_cita_estado
+     CHECK (estado IN (
+       'programada','confirmada','sala_espera','en_consultorio',
+       'completada','cancelada','reprogramada','no_asistio'
+     ))`
+  );
 }
 
 async function seedDefaults() {
@@ -184,32 +352,24 @@ async function seedDefaults() {
     await upsertCfg.run(k, v);
   }
 
-  const upsertCups = statement(
-    `INSERT INTO cups_tarifas (codigo, nombre, tipo, valor, activo)
-     VALUES (?, ?, ?, ?, 1)
-     ON DUPLICATE KEY UPDATE
-       nombre = VALUES(nombre),
-       tipo = VALUES(tipo)`
-  );
-  for (const c of CUPS_ODONTOLOGIA) {
-    await upsertCups.run(c.codigo, c.nombre, c.tipo, c.valor);
-  }
+  const dbApi = { prepare: statement };
+  await syncCupsFromExcel(dbApi, { fallback: true });
+  await seedMedicamentos(dbApi);
 
-  const columnas = await statement(
-    `SELECT COLUMN_NAME AS nombre
-     FROM information_schema.columns
-     WHERE table_schema = DATABASE() AND table_name = 'historias_clinicas'`
-  ).all();
-  const tiene = new Set(columnas.map((c) => String(c.nombre || c.COLUMN_NAME || '').toLowerCase()));
-  if (!tiene.has('diagnostico')) {
-    await statement('ALTER TABLE historias_clinicas ADD COLUMN diagnostico TEXT NULL').run();
+  const tablasCie = [
+    'historias_clinicas',
+    'odontograma_dientes',
+    'ordenes_laboratorio',
+    'incapacidades',
+    'remisiones',
+    'contrareferencias'
+  ];
+  for (const tabla of tablasCie) {
+    await statement(
+      `UPDATE ${tabla} SET diagnostico_cie = REPLACE(diagnostico_cie, '.', '') WHERE diagnostico_cie LIKE '%.%'`
+    ).run();
   }
-  if (!tiene.has('diagnostico_cie')) {
-    await statement('ALTER TABLE historias_clinicas ADD COLUMN diagnostico_cie VARCHAR(16) NULL').run();
-  }
-  if (!tiene.has('numero_autorizacion')) {
-    await statement('ALTER TABLE historias_clinicas ADD COLUMN numero_autorizacion VARCHAR(64) NULL').run();
-  }
+  await statement(`DELETE FROM cie10 WHERE codigo LIKE '%.%'`).run();
 
   const insCie = statement('INSERT IGNORE INTO cie10 (codigo, nombre, activo) VALUES (?, ?, 1)');
   for (const [codigo, nombre] of CIE10) {
@@ -223,45 +383,6 @@ async function seedDefaults() {
     await statement('INSERT INTO configuracion (clave, valor) VALUES (?, ?)').run(
       'consentimiento_plantilla',
       CONSENT_TEMPLATE
-    );
-  }
-
-  await seedEspecialidades();
-}
-
-async function seedEspecialidades() {
-  await exec(`
-    CREATE TABLE IF NOT EXISTS especialidades (
-      id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      nombre VARCHAR(120) NOT NULL,
-      activo TINYINT(1) NOT NULL DEFAULT 1,
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_especialidades_nombre (nombre)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  `);
-  const ins = statement('INSERT IGNORE INTO especialidades (nombre, activo) VALUES (?, 1)');
-  for (const nombre of ESPECIALIDADES) {
-    await ins.run(nombre);
-  }
-  const tablas = await statement(
-    `SELECT table_name AS nombre
-     FROM information_schema.tables
-     WHERE table_schema = DATABASE()`
-  ).all();
-  const actuales = new Set(tablas.map((t) => String(t.nombre || t.TABLE_NAME || '').toLowerCase()));
-  const copias = [
-    ['especialistas', 'especialidad'],
-    ['remisiones', 'especialidad_destino'],
-    ['contrareferencias', 'especialidad_origen'],
-    ['consentimientos', 'especialidad']
-  ];
-  for (const [table, column] of copias) {
-    if (!actuales.has(table)) continue;
-    await exec(
-      `INSERT IGNORE INTO especialidades (nombre)
-       SELECT DISTINCT TRIM(\`${column}\`) FROM \`${table}\`
-       WHERE \`${column}\` IS NOT NULL AND TRIM(\`${column}\`) <> ''`
     );
   }
 }

@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS agenda_slots (
   agenda_id INT NOT NULL,
   fecha DATE NOT NULL,
   hora CHAR(5) NOT NULL,
+  hora_fin CHAR(5) NULL,
+  tipo_atencion VARCHAR(32) NOT NULL DEFAULT 'consulta',
+  duracion_min INT NOT NULL DEFAULT 30,
   disponible TINYINT(1) NOT NULL DEFAULT 1,
   UNIQUE KEY uk_slot (agenda_id, fecha, hora),
   CONSTRAINT fk_slots_agenda FOREIGN KEY (agenda_id) REFERENCES agendas(id) ON DELETE CASCADE
@@ -82,13 +85,21 @@ CREATE TABLE IF NOT EXISTS citas (
   fecha DATE NOT NULL,
   hora CHAR(5) NOT NULL,
   motivo VARCHAR(255) NOT NULL,
+  tipo_atencion VARCHAR(32) NULL,
+  duracion_min INT NULL,
   estado VARCHAR(24) NOT NULL DEFAULT 'programada',
+  fecha_recordatorio DATE NULL,
+  recordatorio_enviado TINYINT(1) NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_citas_fecha (fecha),
   KEY idx_citas_especialista (especialista_id),
   CONSTRAINT fk_citas_paciente FOREIGN KEY (paciente_id) REFERENCES pacientes(id),
   CONSTRAINT fk_citas_especialista FOREIGN KEY (especialista_id) REFERENCES especialistas(id),
-  CONSTRAINT fk_citas_slot FOREIGN KEY (slot_id) REFERENCES agenda_slots(id)
+  CONSTRAINT fk_citas_slot FOREIGN KEY (slot_id) REFERENCES agenda_slots(id),
+  CONSTRAINT chk_cita_estado CHECK (estado IN (
+    'programada','confirmada','sala_espera','en_consultorio',
+    'completada','cancelada','reprogramada','no_asistio'
+  ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS historias_clinicas (
@@ -103,22 +114,26 @@ CREATE TABLE IF NOT EXISTS historias_clinicas (
   antecedentes TEXT NULL,
   examen_estomatologico TEXT NULL,
   plan_tratamiento TEXT NULL,
+  diagnostico TEXT NULL,
+  diagnostico_cie VARCHAR(16) NULL,
   observaciones TEXT NULL,
+  anamnesis LONGTEXT NULL,
   tipo_odontograma VARCHAR(16) NOT NULL DEFAULT 'adulto',
+  estado VARCHAR(16) NOT NULL DEFAULT 'abierta',
+  fecha_cierre DATETIME NULL,
+  cerrada_por INT NULL,
+  firma_paciente_hc LONGTEXT NULL,
+  firma_paciente_token VARCHAR(64) NULL,
+  firma_paciente_fecha DATETIME NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   KEY idx_historias_paciente (paciente_id),
   KEY idx_historias_fecha (fecha),
-  CONSTRAINT chk_tipo_odontograma CHECK (tipo_odontograma IN ('adulto','nino')),
+  CONSTRAINT chk_tipo_odontograma CHECK (tipo_odontograma IN ('adulto','nino','adolescente')),
+  CONSTRAINT chk_historia_estado CHECK (estado IN ('abierta','cerrada')),
   CONSTRAINT fk_historias_paciente FOREIGN KEY (paciente_id) REFERENCES pacientes(id),
   CONSTRAINT fk_historias_cita FOREIGN KEY (cita_id) REFERENCES citas(id),
   CONSTRAINT fk_historias_especialista FOREIGN KEY (especialista_id) REFERENCES especialistas(id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS cie10 (
-  codigo VARCHAR(16) NOT NULL PRIMARY KEY,
-  nombre VARCHAR(255) NOT NULL,
-  activo TINYINT(1) NOT NULL DEFAULT 1
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS odontograma_dientes (
@@ -174,6 +189,8 @@ CREATE TABLE IF NOT EXISTS ordenes_laboratorio (
   diagnostico TEXT NULL,
   diagnostico_cie VARCHAR(16) NULL,
   prioridad VARCHAR(24) NOT NULL DEFAULT 'Rutina',
+  lectura LONGTEXT NULL,
+  impresion_diagnostica LONGTEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT chk_orden_tipo CHECK (tipo IN ('laboratorio','imagen')),
   CONSTRAINT fk_ordenes_historia FOREIGN KEY (historia_id) REFERENCES historias_clinicas(id) ON DELETE CASCADE
@@ -223,6 +240,22 @@ CREATE TABLE IF NOT EXISTS remisiones (
   CONSTRAINT fk_remisiones_historia FOREIGN KEY (historia_id) REFERENCES historias_clinicas(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS contrareferencias (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  historia_id INT NOT NULL,
+  referencia_id INT NULL,
+  fecha DATE NOT NULL,
+  especialidad_origen VARCHAR(120) NOT NULL,
+  resumen_atencion TEXT NOT NULL,
+  diagnostico TEXT NULL,
+  diagnostico_cie VARCHAR(16) NULL,
+  tratamiento_realizado TEXT NULL,
+  recomendaciones TEXT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_contra_historia FOREIGN KEY (historia_id) REFERENCES historias_clinicas(id) ON DELETE CASCADE,
+  CONSTRAINT fk_contra_referencia FOREIGN KEY (referencia_id) REFERENCES remisiones(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS usuarios (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   usuario VARCHAR(64) NOT NULL,
@@ -243,6 +276,22 @@ CREATE TABLE IF NOT EXISTS cups_tarifas (
   nombre VARCHAR(255) NOT NULL,
   tipo VARCHAR(64) NOT NULL,
   valor INT NOT NULL,
+  activo TINYINT(1) NOT NULL DEFAULT 1,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS cie10 (
+  codigo VARCHAR(16) NOT NULL PRIMARY KEY,
+  nombre VARCHAR(255) NOT NULL,
+  activo TINYINT(1) NOT NULL DEFAULT 1
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS medicamentos (
+  codigo VARCHAR(32) NOT NULL PRIMARY KEY,
+  nombre VARCHAR(255) NOT NULL,
+  presentacion VARCHAR(160) NOT NULL,
+  posologia_sugerida VARCHAR(255) NULL,
+  cantidad_sugerida INT NULL,
   activo TINYINT(1) NOT NULL DEFAULT 1,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -274,6 +323,7 @@ CREATE TABLE IF NOT EXISTS sesion_procedimientos (
   cantidad INT NOT NULL DEFAULT 1,
   paquete_id INT NULL,
   valor_unitario INT NULL,
+  numero_autorizacion VARCHAR(64) NULL,
   orden INT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_sesion_historia (historia_id),
@@ -327,6 +377,7 @@ CREATE TABLE IF NOT EXISTS consentimientos (
   paciente_id INT NOT NULL,
   especialista_id INT NOT NULL,
   historia_id INT NULL,
+  especialidad VARCHAR(120) NULL,
   titulo VARCHAR(255) NOT NULL,
   procedimiento VARCHAR(255) NOT NULL,
   contenido LONGTEXT NOT NULL,

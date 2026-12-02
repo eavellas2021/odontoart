@@ -26,7 +26,14 @@ export default function Facturacion() {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [editCodigo, setEditCodigo] = useState(null);
+  const [editNombre, setEditNombre] = useState('');
   const [editValor, setEditValor] = useState('');
+  const [nuevoCups, setNuevoCups] = useState({
+    codigo: '',
+    nombre: '',
+    tipo: 'procedimiento',
+    valor: ''
+  });
   const [printCobro, setPrintCobro] = useState(false);
   const [consecutivo, setConsecutivo] = useState('');
   const [paqueteForm, setPaqueteForm] = useState({
@@ -37,6 +44,10 @@ export default function Facturacion() {
   });
   const [paqueteCups, setPaqueteCups] = useState('');
   const [paqueteCant, setPaqueteCant] = useState('1');
+  const [epsList, setEpsList] = useState([]);
+  const [relMes, setRelMes] = useState(String(new Date().getMonth() + 1));
+  const [relAnio, setRelAnio] = useState(String(new Date().getFullYear()));
+  const [relEps, setRelEps] = useState('RES004');
 
   async function refresh() {
     const [c, f, cfg, pq] = await Promise.all([
@@ -79,6 +90,7 @@ export default function Facturacion() {
 
   useEffect(() => {
     refresh().catch((e) => setErr(e.message));
+    api.get('/catalogos').then((c) => setEpsList(c.eps || [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -90,11 +102,59 @@ export default function Facturacion() {
     return () => clearTimeout(t);
   }, [printCobro]);
 
-  async function guardarTarifa(codigo) {
+  async function crearCups(e) {
+    e.preventDefault();
+    setErr('');
+    const codigo = nuevoCups.codigo.trim();
+    const nombre = nuevoCups.nombre.trim();
+    const valor = Number(nuevoCups.valor);
+    if (!codigo) {
+      setErr('Indique el código del CUPS');
+      return;
+    }
+    if (!nombre) {
+      setErr('Indique el nombre del CUPS');
+      return;
+    }
+    if (!Number.isInteger(valor) || valor < 0) {
+      setErr('Indique un valor entero mayor o igual a cero');
+      return;
+    }
     try {
-      await api.put(`/cups/${codigo}`, { valor: Number(editValor) });
+      await api.post('/cups', { codigo, nombre, tipo: nuevoCups.tipo, valor });
+      setNuevoCups({ codigo: '', nombre: '', tipo: 'procedimiento', valor: '' });
+      setMsg(`CUPS ${codigo} creado`);
+      await refresh();
+    } catch (ex) {
+      setErr(ex.message);
+    }
+  }
+
+  async function guardarTarifa(codigo) {
+    const nombre = editNombre.trim();
+    if (!nombre) {
+      setErr('Indique el nombre del CUPS');
+      return;
+    }
+    try {
+      await api.put(`/cups/${codigo}`, { valor: Number(editValor), nombre });
       setEditCodigo(null);
-      setMsg(`Tarifa ${codigo} actualizada`);
+      setMsg(`CUPS ${codigo} actualizado`);
+      await refresh();
+    } catch (ex) {
+      setErr(ex.message);
+    }
+  }
+
+  async function anularRipsFactura(factura) {
+    if (!factura?.rips_export_id) return;
+    if (!window.confirm(`¿Anular el RIPS de la factura ${factura.numero}? Después podrá volver a generar el JSON desde la historia clínica.`)) {
+      return;
+    }
+    setErr('');
+    try {
+      await api.post(`/rips/${factura.rips_export_id}/anular`);
+      setMsg(`RIPS de la factura ${factura.numero} anulado. Puede volver a generarlo desde la historia clínica.`);
       await refresh();
     } catch (ex) {
       setErr(ex.message);
@@ -132,6 +192,23 @@ export default function Facturacion() {
     setPaqueteCant('1');
   }
 
+  async function descargarRelacion(e) {
+    e.preventDefault();
+    setErr('');
+    const eps = epsList.find((x) => x.codigo === relEps);
+    const nombreEps = String(eps?.nombre || (relEps ? relEps : 'TODAS')).replace(/\s+/g, '_');
+    const mes = String(relMes).padStart(2, '0');
+    try {
+      await api.download(
+        `/facturas/relacion-atenciones?anio=${encodeURIComponent(relAnio)}&mes=${encodeURIComponent(relMes)}&eps=${encodeURIComponent(relEps)}`,
+        `Relacion_${nombreEps}_${relAnio}-${mes}.xlsx`
+      );
+      setMsg('Relación de pacientes descargada');
+    } catch (ex) {
+      setErr(ex.message);
+    }
+  }
+
   async function crearPaquete(e) {
     e.preventDefault();
     setErr('');
@@ -157,6 +234,46 @@ export default function Facturacion() {
 
         {err && <div className="alert no-print">{err}</div>}
         {msg && <div className="alert alert-ok no-print">{msg}</div>}
+
+        <form className="card no-print" onSubmit={descargarRelacion} style={{ marginBottom: '1rem' }}>
+          <h3 style={{ marginTop: 0 }}>Relación de pacientes atendidos</h3>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Descarga el Excel de los servicios facturados en el mes: documento, régimen, autorización, nombres, CUPS, valores, factura, diagnóstico, municipio y sector.
+          </p>
+          <div className="form-grid">
+            <div className="field">
+              <label>Mes</label>
+              <select value={relMes} onChange={(e) => setRelMes(e.target.value)}>
+                {['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'].map((nombre, i) => (
+                  <option key={nombre} value={String(i + 1)}>{nombre}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Año</label>
+              <input
+                type="number"
+                min="2000"
+                max="2100"
+                required
+                value={relAnio}
+                onChange={(e) => setRelAnio(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label>EPS</label>
+              <select value={relEps} onChange={(e) => setRelEps(e.target.value)}>
+                <option value="">Todas</option>
+                {epsList.map((e) => (
+                  <option key={e.codigo} value={e.codigo}>{e.nombre}</option>
+                ))}
+              </select>
+            </div>
+            <div className="actions">
+              <button className="btn btn-primary" type="submit">Generar relación</button>
+            </div>
+          </div>
+        </form>
 
         <form className="card no-print" onSubmit={guardarConsecutivo} style={{ marginBottom: '1rem' }}>
           <h3 style={{ marginTop: 0 }}>Consecutivo de factura</h3>
@@ -308,6 +425,54 @@ export default function Facturacion() {
         <div className="grid-2 no-print">
           <div className="card table-wrap">
             <h3>Catálogo CUPS / tarifas</h3>
+            {isAdmin && (
+              <form className="form-grid" onSubmit={crearCups} style={{ marginBottom: 12 }}>
+                <div className="field">
+                  <label>Código</label>
+                  <input
+                    required
+                    value={nuevoCups.codigo}
+                    maxLength={16}
+                    onChange={(e) => setNuevoCups({ ...nuevoCups, codigo: e.target.value })}
+                    placeholder="890705"
+                  />
+                </div>
+                <div className="field">
+                  <label>Nombre</label>
+                  <input
+                    required
+                    value={nuevoCups.nombre}
+                    maxLength={255}
+                    onChange={(e) => setNuevoCups({ ...nuevoCups, nombre: e.target.value })}
+                    placeholder="Descripción del CUPS"
+                  />
+                </div>
+                <div className="field">
+                  <label>Tipo</label>
+                  <select
+                    value={nuevoCups.tipo}
+                    onChange={(e) => setNuevoCups({ ...nuevoCups, tipo: e.target.value })}
+                  >
+                    <option value="consulta">consulta</option>
+                    <option value="procedimiento">procedimiento</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Valor</label>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={nuevoCups.valor}
+                    onChange={(e) => setNuevoCups({ ...nuevoCups, valor: e.target.value })}
+                  />
+                </div>
+                <div className="actions">
+                  <button className="btn btn-primary" type="submit">Crear CUPS</button>
+                </div>
+              </form>
+            )}
             <table>
               <thead>
                 <tr>
@@ -324,7 +489,18 @@ export default function Facturacion() {
                     <td>
                       <code>{c.codigo}</code>
                     </td>
-                    <td>{c.nombre}</td>
+                    <td>
+                      {editCodigo === c.codigo ? (
+                        <input
+                          value={editNombre}
+                          onChange={(e) => setEditNombre(e.target.value)}
+                          maxLength={255}
+                          style={{ width: '100%', minWidth: 220 }}
+                        />
+                      ) : (
+                        c.nombre
+                      )}
+                    </td>
                     <td>
                       <span className="badge">{c.tipo}</span>
                     </td>
@@ -362,6 +538,7 @@ export default function Facturacion() {
                             className="btn btn-ghost btn-sm"
                             onClick={() => {
                               setEditCodigo(c.codigo);
+                              setEditNombre(c.nombre || '');
                               setEditValor(String(c.valor));
                             }}
                           >
@@ -405,9 +582,16 @@ export default function Facturacion() {
                       <td>{f.fecha}</td>
                       <td>{money(f.total)}</td>
                       <td>
-                        <button className="btn btn-ghost btn-sm" onClick={() => verFactura(f.id)}>
-                          Ver
-                        </button>
+                        <div className="actions">
+                          <button className="btn btn-ghost btn-sm" onClick={() => verFactura(f.id)}>
+                            Ver
+                          </button>
+                          {f.rips_export_id && (
+                            <button className="btn btn-ghost btn-sm" type="button" onClick={() => anularRipsFactura(f)}>
+                              Anular RIPS
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

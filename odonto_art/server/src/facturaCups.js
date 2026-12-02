@@ -1,7 +1,8 @@
 /**
  * Factura CUPS con la estructura de FE13477.json.
  * No altera el generador RIPS existente.
- * codServicio 311 (consulta) y 748 (procedimiento) son los de ese archivo validado.
+ * codServicio sale del código de la especialidad del especialista.
+ * Si esa especialidad no tiene código, consulta usa 311 y procedimiento 748.
  */
 const COD_SERVICIO_CONSULTA = 311;
 const COD_SERVICIO_PROCEDIMIENTO = 748;
@@ -111,6 +112,10 @@ export function generarFacturaCups({
         ? Number(it.valor_unitario) || 0
         : tarifa(cups);
       const esConsulta = esConsultaCups(cups, cupsTipos);
+      const codServicio = codServicioAtencion(
+        h,
+        esConsulta ? COD_SERVICIO_CONSULTA : COD_SERVICIO_PROCEDIMIENTO
+      );
       for (let n = 0; n < cantidad; n += 1) {
         if (esConsulta) {
           consultas.push(
@@ -122,7 +127,8 @@ export function generarFacturaCups({
               dx,
               docMedico,
               valor,
-              consecutivo: consultas.length + 1
+              consecutivo: consultas.length + 1,
+              codServicio
             })
           );
         } else {
@@ -135,7 +141,8 @@ export function generarFacturaCups({
               dx,
               docMedico,
               valor,
-              consecutivo: procedimientos.length + 1
+              consecutivo: procedimientos.length + 1,
+              codServicio
             })
           );
         }
@@ -194,7 +201,7 @@ export function validarFacturaCups(json) {
   return true;
 }
 
-function consulta({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, consecutivo }) {
+function consulta({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, consecutivo, codServicio }) {
   return {
     codPrestador: prestador,
     fechaInicioAtencion: fechaHora(fecha, '08:00'),
@@ -202,7 +209,7 @@ function consulta({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, 
     codConsulta: String(cups),
     modalidadGrupoServicioTecSal: '01',
     grupoServicios: '01',
-    codServicio: COD_SERVICIO_CONSULTA,
+    codServicio: codServicio ?? COD_SERVICIO_CONSULTA,
     finalidadTecnologiaSalud: '16',
     causaMotivoAtencion: '38',
     codDiagnosticoPrincipal: dx,
@@ -220,7 +227,7 @@ function consulta({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, 
   };
 }
 
-function procedimiento({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, consecutivo }) {
+function procedimiento({ prestador, fecha, autorizacion, cups, dx, docMedico, valor, consecutivo, codServicio }) {
   return {
     codPrestador: prestador,
     fechaInicioAtencion: fechaHora(fecha, '08:30'),
@@ -230,7 +237,7 @@ function procedimiento({ prestador, fecha, autorizacion, cups, dx, docMedico, va
     viaIngresoServicioSalud: '02',
     modalidadGrupoServicioTecSal: '01',
     grupoServicios: '01',
-    codServicio: COD_SERVICIO_PROCEDIMIENTO,
+    codServicio: codServicio ?? COD_SERVICIO_PROCEDIMIENTO,
     finalidadTecnologiaSalud: '16',
     tipoDocumentoIdentificacion: 'CC',
     numDocumentoIdentificacion: docMedico,
@@ -250,6 +257,12 @@ function exigirClaves(obj, claves, nombre) {
   if (actuales.length !== claves.length || claves.some((k, i) => actuales[i] !== k)) {
     throw new Error(`La estructura de ${nombre} no coincide con FE13477`);
   }
+}
+
+function codServicioAtencion(historia, fallback) {
+  const propio = historia?.cod_servicio_especialidad;
+  if (propio !== null && propio !== undefined && propio !== '') return propio;
+  return fallback;
 }
 
 function esConsultaCups(codigo, cupsTipos) {

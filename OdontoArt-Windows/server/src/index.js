@@ -8,6 +8,7 @@ import db from './db.js';
 import routes from './routes.js';
 import { ensureDefaultUsers } from './auth.js';
 import { CUPS_ODONTOLOGIA } from './data/cups.js';
+import { lanHttpBases } from './lan.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -52,6 +53,11 @@ async function start() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`OdontoArt API en http://localhost:${PORT} (MySQL)`);
+    const lans = lanHttpBases(PORT);
+    if (lans.length) {
+      console.log('Firma Wi‑Fi (celular/tablet):');
+      for (const u of lans) console.log(`  ${u}/firmar/<token>`);
+    }
   });
 }
 

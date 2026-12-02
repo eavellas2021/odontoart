@@ -22,6 +22,7 @@ import {
 } from './catalogs.js';
 import { enriquecerPaciente, generarRips } from './rips.js';
 import { generarFacturaCups } from './facturaCups.js';
+import { libroRelacion } from './reporteAtenciones.js';
 import {
   TIPOS_ATENCION,
   tipoAtencionByCodigo,
@@ -124,21 +125,32 @@ registerHcSignatureRoutes(router);
 
 router.use(authRequired);
 
+function codigoEspecialidad(valor) {
+  const codigo = String(valor || '').trim();
+  if (!codigo) return null;
+  if (codigo.length > 16) return false;
+  return codigo;
+}
+
 router.get('/especialidades', async (_req, res) => {
   const rows = await db
-    .prepare('SELECT id, nombre, activo FROM especialidades ORDER BY nombre')
+    .prepare('SELECT id, nombre, codigo, activo FROM especialidades ORDER BY nombre')
     .all();
   res.json(rows);
 });
 
 router.post('/especialidades', async (req, res) => {
   const nombre = String(req.body?.nombre || '').trim();
+  const codigo = codigoEspecialidad(req.body?.codigo);
   if (!nombre) return res.status(400).json({ error: 'El nombre de la especialidad es obligatorio' });
   if (nombre.length > 120) return res.status(400).json({ error: 'El nombre supera 120 caracteres' });
+  if (codigo === false) return res.status(400).json({ error: 'El código de la especialidad supera 16 caracteres' });
   try {
-    const info = await db.prepare('INSERT INTO especialidades (nombre, activo) VALUES (?, 1)').run(nombre);
+    const info = await db
+      .prepare('INSERT INTO especialidades (nombre, codigo, activo) VALUES (?, ?, 1)')
+      .run(nombre, codigo);
     const row = await db
-      .prepare('SELECT id, nombre, activo FROM especialidades WHERE id = ?')
+      .prepare('SELECT id, nombre, codigo, activo FROM especialidades WHERE id = ?')
       .get(info.lastInsertRowid);
     res.status(201).json(row);
   } catch (e) {
@@ -149,12 +161,15 @@ router.post('/especialidades', async (req, res) => {
 
 router.put('/especialidades/:id', async (req, res) => {
   const actual = await db
-    .prepare('SELECT id, nombre, activo FROM especialidades WHERE id = ?')
+    .prepare('SELECT id, nombre, codigo, activo FROM especialidades WHERE id = ?')
     .get(req.params.id);
   if (!actual) return res.status(404).json({ error: 'Especialidad no encontrada' });
   const nombre = String(req.body?.nombre ?? actual.nombre).trim();
+  const codigo =
+    req.body?.codigo === undefined ? actual.codigo || null : codigoEspecialidad(req.body.codigo);
   if (!nombre) return res.status(400).json({ error: 'El nombre de la especialidad es obligatorio' });
   if (nombre.length > 120) return res.status(400).json({ error: 'El nombre supera 120 caracteres' });
+  if (codigo === false) return res.status(400).json({ error: 'El código de la especialidad supera 16 caracteres' });
   const activo =
     req.body?.activo === undefined || req.body?.activo === null
       ? actual.activo
@@ -162,7 +177,9 @@ router.put('/especialidades/:id', async (req, res) => {
         ? 0
         : 1;
   try {
-    await db.prepare('UPDATE especialidades SET nombre = ?, activo = ? WHERE id = ?').run(nombre, activo, actual.id);
+    await db
+      .prepare('UPDATE especialidades SET nombre = ?, codigo = ?, activo = ? WHERE id = ?')
+      .run(nombre, codigo, activo, actual.id);
   } catch (e) {
     if (isUniqueError(e)) return res.status(400).json({ error: 'Esa especialidad ya existe' });
     throw e;
@@ -173,7 +190,7 @@ router.put('/especialidades/:id', async (req, res) => {
     await db.prepare('UPDATE especialistas SET especialidad = ? WHERE especialidad = ?').run(nombre, actual.nombre);
     await db.prepare('UPDATE consentimientos SET especialidad = ? WHERE especialidad = ?').run(nombre, actual.nombre);
   }
-  res.json(await db.prepare('SELECT id, nombre, activo FROM especialidades WHERE id = ?').get(actual.id));
+  res.json(await db.prepare('SELECT id, nombre, codigo, activo FROM especialidades WHERE id = ?').get(actual.id));
 });
 
 router.get('/config', async (_req, res) => {
@@ -260,20 +277,56 @@ router.get('/cups', async (_req, res) => {
   res.json(rows.length ? rows : CUPS_ODONTOLOGIA.map((c) => ({ ...c, activo: 1 })));
 });
 
+router.post('/cups', requireRole('admin'), async (req, res) => {
+  const codigo = String(req.body?.codigo || '').trim();
+  const nombre = String(req.body?.nombre || '').trim();
+  const tipo = String(req.body?.tipo || '').trim().toLowerCase();
+  const valor = Number(req.body?.valor);
+  if (!codigo || codigo.length > 16 || /\s/.test(codigo)) {
+    return res.status(400).json({ error: 'Indique un código CUPS de hasta 16 caracteres, sin espacios' });
+  }
+  if (!nombre || nombre.length > 255) {
+    return res.status(400).json({ error: 'Indique el nombre del CUPS' });
+  }
+  if (tipo !== 'consulta' && tipo !== 'procedimiento') {
+    return res.status(400).json({ error: 'El tipo debe ser consulta o procedimiento' });
+  }
+  if (!Number.isInteger(valor) || valor < 0) {
+    return res.status(400).json({ error: 'Indique un valor entero mayor o igual a cero' });
+  }
+  const existing = await db.prepare('SELECT codigo FROM cups_tarifas WHERE codigo = ?').get(codigo);
+  if (existing) return res.status(400).json({ error: 'Ese código CUPS ya existe' });
+  try {
+    await db
+      .prepare('INSERT INTO cups_tarifas (codigo, nombre, tipo, valor, activo) VALUES (?,?,?,?,1)')
+      .run(codigo, nombre, tipo, valor);
+  } catch (e) {
+    if (isUniqueError(e)) return res.status(400).json({ error: 'Ese código CUPS ya existe' });
+    throw e;
+  }
+  res.status(201).json(await db.prepare('SELECT * FROM cups_tarifas WHERE codigo = ?').get(codigo));
+});
+
 router.put('/cups/:codigo', requireRole('admin'), async (req, res) => {
   const { valor, nombre, activo } = req.body || {};
+  let nombreGuardar = null;
+  if (nombre != null) {
+    nombreGuardar = String(nombre).trim();
+    if (!nombreGuardar) return res.status(400).json({ error: 'Indique el nombre del CUPS' });
+    if (nombreGuardar.length > 255) return res.status(400).json({ error: 'El nombre del CUPS es demasiado largo' });
+  }
   const existing = await db.prepare('SELECT * FROM cups_tarifas WHERE codigo = ?').get(req.params.codigo);
   if (!existing) {
     const base = CUPS_ODONTOLOGIA.find((c) => c.codigo === req.params.codigo);
     if (!base) return res.status(404).json({ error: 'CUPS no encontrado' });
     await db.prepare(
       `INSERT INTO cups_tarifas (codigo, nombre, tipo, valor, activo) VALUES (?,?,?,?,?)`
-    ).run(base.codigo, nombre || base.nombre, base.tipo, Number(valor ?? base.valor), activo == null ? 1 : Number(activo));
+    ).run(base.codigo, nombreGuardar || base.nombre, base.tipo, Number(valor ?? base.valor), activo == null ? 1 : Number(activo));
   } else {
     await db.prepare(
       `UPDATE cups_tarifas SET valor = ?, nombre = COALESCE(?, nombre), activo = COALESCE(?, activo),
        updated_at = datetime('now','localtime') WHERE codigo = ?`
-    ).run(Number(valor ?? existing.valor), nombre ?? null, activo == null ? null : Number(activo), req.params.codigo);
+    ).run(Number(valor ?? existing.valor), nombreGuardar, activo == null ? null : Number(activo), req.params.codigo);
   }
   res.json(await db.prepare('SELECT * FROM cups_tarifas WHERE codigo = ?').get(req.params.codigo));
 });
@@ -1180,6 +1233,56 @@ router.get('/historias/:id', async (req, res) => {
   res.json(h);
 });
 
+function catalogoDientes(tipo) {
+  if (tipo === 'nino') return DIENTES_NINO;
+  if (tipo === 'adolescente') return DIENTES_ADOLESCENTE;
+  return DIENTES_ADULTO;
+}
+
+async function copiarHallazgosPrevios(pacienteId, historiaId) {
+  const previaPerio = await db
+    .prepare(
+      `SELECT h.id, h.tipo_odontograma
+       FROM historias_clinicas h
+       WHERE h.paciente_id = ? AND h.id <> ?
+         AND EXISTS (SELECT 1 FROM periodontograma p WHERE p.historia_id = h.id)
+       ORDER BY h.fecha DESC, h.id DESC
+       LIMIT 1`
+    )
+    .get(pacienteId, historiaId);
+
+  if (previaPerio) {
+    await db
+      .prepare(
+        `INSERT INTO periodontograma
+         (historia_id, numero_diente, pv_md, pv_c, pv_di, pl_md, pl_c, pl_di,
+          sangrado, placa, recesion, movilidad, furca, observaciones)
+         SELECT ?, numero_diente, pv_md, pv_c, pv_di, pl_md, pl_c, pl_di,
+          sangrado, placa, recesion, movilidad, furca, observaciones
+         FROM periodontograma WHERE historia_id = ?`
+      )
+      .run(historiaId, previaPerio.id);
+  }
+
+  const historia = await db
+    .prepare('SELECT tipo_odontograma FROM historias_clinicas WHERE id = ?')
+    .get(historiaId);
+  const existentes = new Set(
+    (await db.prepare('SELECT numero_diente FROM odontograma_dientes WHERE historia_id = ?').all(historiaId)).map(
+      (r) => String(r.numero_diente)
+    )
+  );
+  const ins = await db.prepare(
+    `INSERT INTO odontograma_dientes
+     (historia_id, numero_diente, condicion)
+     VALUES (?,?,?)`
+  );
+  for (const numero of catalogoDientes(historia?.tipo_odontograma)) {
+    if (existentes.has(String(numero))) continue;
+    await ins.run(historiaId, numero, 'Sano');
+  }
+}
+
 router.post('/historias', async (req, res) => {
   const b = req.body || {};
   if (!b.paciente_id || !b.fecha) {
@@ -1216,6 +1319,7 @@ router.post('/historias', async (req, res) => {
       String(b.numero_autorizacion || '').trim() || null,
       tipoOd
     );
+  await copiarHallazgosPrevios(b.paciente_id, info.lastInsertRowid);
   res.status(201).json(await getHistoriaCompleta(info.lastInsertRowid));
 });
 
@@ -1778,6 +1882,80 @@ async function nextFacturaNumero() {
   return numero;
 }
 
+async function numeroFacturaConsecutivoActual() {
+  const cfg = Object.fromEntries(
+    (await db.prepare('SELECT clave, valor FROM configuracion').all()).map((r) => [r.clave, r.valor])
+  );
+  const prefijo = cfg.factura_prefijo || 'FEV';
+  const consecutivo = Number(cfg.factura_consecutivo || 1);
+  return formatFacturaNumero(prefijo, consecutivo);
+}
+
+async function facturaDeReferencia({ facturaId, historiaIds }) {
+  if (facturaId) {
+    const factura = await db.prepare('SELECT * FROM facturas WHERE id = ?').get(facturaId);
+    if (String(factura?.numero || '').trim()) return factura;
+  }
+  for (const hid of historiaIds || []) {
+    const factura = await db
+      .prepare('SELECT * FROM facturas WHERE historia_id = ? ORDER BY id DESC LIMIT 1')
+      .get(hid);
+    if (String(factura?.numero || '').trim()) return factura;
+  }
+  return null;
+}
+
+async function numeroRipsInicial(historiaIds) {
+  for (const hid of historiaIds || []) {
+    const id = Number(hid);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const row = await db
+      .prepare(
+        `SELECT num_factura FROM rips_exportaciones
+         WHERE COALESCE(estado, 'generado') <> 'anulado'
+           AND (historia_ids = ? OR historia_ids LIKE ? OR historia_ids LIKE ? OR historia_ids LIKE ?)
+         ORDER BY id ASC
+         LIMIT 1`
+      )
+      .get(`[${id}]`, `[${id},%`, `%,${id},%`, `%,${id}]`);
+    const numero = String(row?.num_factura || '').trim();
+    if (numero) return numero;
+  }
+  return '';
+}
+
+async function numeroFacturaYaAsignado({ numFactura, facturaId, historiaIds }) {
+  const factura = await facturaDeReferencia({ facturaId, historiaIds });
+  if (String(factura?.numero || '').trim()) {
+    return { numero: String(factura.numero).trim(), factura, origen: 'factura' };
+  }
+  const previo = await numeroRipsInicial(historiaIds);
+  if (previo) return { numero: previo, factura: null, origen: 'rips' };
+  const explicito = String(numFactura || '').trim();
+  if (explicito) return { numero: explicito, factura: null, origen: 'explicito' };
+  return { numero: '', factura: null, origen: 'nuevo' };
+}
+
+async function confirmarConsecutivoUsado(numeroUsado) {
+  const actual = await numeroFacturaConsecutivoActual();
+  if (actual !== numeroUsado) return;
+  const n = Number(String(numeroUsado).replace(/\D/g, ''));
+  if (!Number.isInteger(n) || n < 1) return;
+  await guardarFacturaConsecutivo(n + 1);
+}
+
+async function numeroParaNuevaFactura(historiaId) {
+  const ya = await db.prepare('SELECT id FROM facturas WHERE historia_id = ? LIMIT 1').get(historiaId);
+  if (!ya) {
+    const reservado = await numeroRipsInicial([historiaId]);
+    if (reservado) {
+      const ocupado = await db.prepare('SELECT id FROM facturas WHERE numero = ?').get(reservado);
+      if (!ocupado) return reservado;
+    }
+  }
+  return nextFacturaNumero();
+}
+
 router.put('/facturas/consecutivo', async (req, res) => {
   const n = Number(req.body?.consecutivo);
   if (!Number.isInteger(n) || n < 1 || n > 999999999) {
@@ -1792,10 +1970,80 @@ router.put('/facturas/consecutivo', async (req, res) => {
   });
 });
 
+router.get('/facturas/relacion-atenciones', async (req, res) => {
+  const anio = Number(req.query.anio);
+  const mes = Number(req.query.mes);
+  const eps = String(req.query.eps || '').trim();
+  if (!Number.isInteger(anio) || anio < 2000 || anio > 2100 || !Number.isInteger(mes) || mes < 1 || mes > 12) {
+    return res.status(400).json({ error: 'Indique un año y un mes válidos' });
+  }
+  const epsRow = eps
+    ? EPS_LIST.find((e) => e.codigo === eps || String(e.nombre).toUpperCase() === eps.toUpperCase())
+    : null;
+  const registros = await db
+    .prepare(
+      `SELECT
+         COALESCE(h.fecha, f.fecha) AS fecha_atencion,
+         p.tipo_identificacion,
+         p.numero_identificacion,
+         p.tipo_afiliado,
+         COALESCE(
+           (SELECT s.numero_autorizacion
+            FROM sesion_procedimientos s
+            WHERE s.historia_id = f.historia_id AND s.cups_codigo = i.cups_codigo
+              AND s.numero_autorizacion IS NOT NULL AND TRIM(s.numero_autorizacion) <> ''
+            ORDER BY s.orden, s.id
+            LIMIT 1),
+           NULLIF(TRIM(h.numero_autorizacion), ''),
+           NULLIF(TRIM(p.numero_autorizacion), '')
+         ) AS autorizacion,
+         p.apellidos,
+         p.nombres,
+         p.fecha_nacimiento,
+         p.sexo,
+         i.cups_codigo,
+         COALESCE(NULLIF(TRIM(i.descripcion), ''), ct.nombre, i.cups_codigo) AS servicio,
+         i.cantidad,
+         i.valor_unitario,
+         f.numero AS numero_factura,
+         h.diagnostico_cie,
+         p.ciudad,
+         p.zona,
+         f.fecha AS fecha_factura
+       FROM facturas f
+       JOIN pacientes p ON p.id = f.paciente_id
+       JOIN factura_items i ON i.factura_id = f.id
+       LEFT JOIN historias_clinicas h ON h.id = f.historia_id
+       LEFT JOIN cups_tarifas ct ON ct.codigo = i.cups_codigo
+       WHERE YEAR(COALESCE(h.fecha, f.fecha)) = ?
+         AND MONTH(COALESCE(h.fecha, f.fecha)) = ?
+         AND (? = '' OR p.eps_codigo = ? OR UPPER(TRIM(p.eps_nombre)) = UPPER(?))
+       ORDER BY COALESCE(h.fecha, f.fecha), f.id, i.id`
+    )
+    .all(anio, mes, eps, eps, epsRow?.nombre || eps);
+  const buffer = libroRelacion({
+    epsNombre: eps ? epsRow?.nombre || eps : 'TODAS LAS EPS',
+    anio,
+    mes,
+    registros
+  });
+  const mesTxt = String(mes).padStart(2, '0');
+  const epsArchivo = String(epsRow?.nombre || eps || 'TODAS').replace(/[^\w]+/g, '_');
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="Relacion_${epsArchivo}_${anio}-${mesTxt}.xlsx"`
+  );
+  res.send(buffer);
+});
+
 router.get('/facturas', async (req, res) => {
   const { paciente_id, historia_id } = req.query;
   let sql = `SELECT f.*, p.nombres || ' ' || p.apellidos AS paciente_nombre, p.numero_identificacion,
-             p.tipo_identificacion, p.tipo_afiliado, p.telefono_movil, p.ciudad, p.nombres, p.apellidos
+             p.tipo_identificacion, p.tipo_afiliado, p.telefono_movil, p.ciudad, p.nombres, p.apellidos,
+             (SELECT r.id FROM rips_exportaciones r
+              WHERE r.num_factura = f.numero AND COALESCE(r.estado, 'generado') <> 'anulado'
+              ORDER BY r.id DESC LIMIT 1) AS rips_export_id
              FROM facturas f JOIN pacientes p ON p.id = f.paciente_id WHERE 1=1`;
   const params = [];
   if (paciente_id) {
@@ -1887,7 +2135,7 @@ router.post('/facturas/desde-historia/:historiaId', async (req, res) => {
   }
 
   const total = items.reduce((s, i) => s + i.valor_total, 0);
-  const numero = await nextFacturaNumero();
+  const numero = await numeroParaNuevaFactura(historia.id);
 
   const create = db.transaction(async () => {
     const info = await db
@@ -1926,6 +2174,22 @@ router.post('/facturas/desde-historia/:historiaId', async (req, res) => {
   res.status(201).json(f);
 });
 
+async function codServicioDeHistoria(historia) {
+  const nombre = String(historia?.especialista_especialidad || '').trim();
+  if (!nombre) return null;
+  const row = await db
+    .prepare(
+      `SELECT codigo FROM especialidades
+       WHERE LOWER(TRIM(nombre)) = LOWER(?)
+       ORDER BY activo DESC, id ASC
+       LIMIT 1`
+    )
+    .get(nombre);
+  const codigo = String(row?.codigo || '').trim();
+  if (!codigo) return null;
+  return /^\d+$/.test(codigo) ? Number(codigo) : codigo;
+}
+
 async function documentoMedicoHistoria(historiaId) {
   const row = await db
     .prepare(
@@ -1950,17 +2214,19 @@ router.post('/rips/generar', async (req, res) => {
   );
   const prestadorNit = cfg.prestador_nit || '900000000';
 
-  let facturaNumero = numFactura;
+  const asignado = await numeroFacturaYaAsignado({
+    numFactura,
+    facturaId: factura_id,
+    historiaIds: historia_ids
+  });
+  let facturaNumero = asignado.numero;
+  if (!facturaNumero) facturaNumero = await numeroFacturaConsecutivoActual();
   let facturaItemsByHistoria = {};
 
-  if (factura_id) {
-    const factura = await db.prepare('SELECT * FROM facturas WHERE id = ?').get(factura_id);
-    if (factura) {
-      facturaNumero = factura.numero;
-      facturaItemsByHistoria[factura.historia_id] = await db
-        .prepare('SELECT * FROM factura_items WHERE factura_id = ?')
-        .all(factura.id);
-    }
+  if (asignado.factura) {
+    facturaItemsByHistoria[asignado.factura.historia_id] = await db
+      .prepare('SELECT * FROM factura_items WHERE factura_id = ?')
+      .all(asignado.factura.id);
   }
 
   const getTarifa = await loadTarifaFn();
@@ -1976,12 +2242,10 @@ router.post('/rips/generar', async (req, res) => {
         .get(hid);
       if (ultima) {
         facturaItems = await db.prepare('SELECT * FROM factura_items WHERE factura_id = ?').all(ultima.id);
-        if (!facturaNumero) {
-          facturaNumero = (await db.prepare('SELECT numero FROM facturas WHERE id = ?').get(ultima.id))?.numero;
-        }
       }
     }
     historia.especialista_documento = await documentoMedicoHistoria(historia.id);
+    historia.cod_servicio_especialidad = await codServicioDeHistoria(historia);
     registros.push({
       paciente,
       historia,
@@ -2008,6 +2272,8 @@ router.post('/rips/generar', async (req, res) => {
     cupsTipos
   });
 
+  if (asignado.origen === 'nuevo') await confirmarConsecutivoUsado(facturaNumero);
+
   const info = await db
     .prepare(
       `INSERT INTO rips_exportaciones (num_factura, contenido_json, historia_ids) VALUES (?,?,?)`
@@ -2026,19 +2292,19 @@ router.post('/rips/factura-cups', async (req, res) => {
   );
   const getTarifa = await loadTarifaFn();
   const registros = [];
-  let facturaNumero = String(numFactura || '').trim();
+  const asignado = await numeroFacturaYaAsignado({
+    numFactura,
+    historiaIds: historia_ids
+  });
+  let facturaNumero = asignado.numero;
+  if (!facturaNumero) facturaNumero = await numeroFacturaConsecutivoActual();
 
   for (const hid of historia_ids) {
     const historia = await getHistoriaCompleta(hid);
     if (!historia) return res.status(404).json({ error: `Historia ${hid} no encontrada` });
     const paciente = await db.prepare('SELECT * FROM pacientes WHERE id = ?').get(historia.paciente_id);
-    if (!facturaNumero) {
-      const ultima = await db
-        .prepare('SELECT numero FROM facturas WHERE historia_id = ? ORDER BY id DESC LIMIT 1')
-        .get(hid);
-      if (ultima?.numero) facturaNumero = ultima.numero;
-    }
     historia.especialista_documento = await documentoMedicoHistoria(historia.id);
+    historia.cod_servicio_especialidad = await codServicioDeHistoria(historia);
     registros.push({
       paciente,
       historia,
@@ -2060,10 +2326,28 @@ router.post('/rips/factura-cups', async (req, res) => {
       getTarifa,
       cupsTipos
     });
+    if (asignado.origen === 'nuevo') await confirmarConsecutivoUsado(facturaNumero);
+    if (!asignado.factura && (asignado.origen === 'nuevo' || asignado.origen === 'explicito')) {
+      await db
+        .prepare(
+          `INSERT INTO rips_exportaciones (num_factura, contenido_json, historia_ids) VALUES (?,?,?)`
+        )
+        .run(facturaNumero, JSON.stringify(json), JSON.stringify(historia_ids));
+    }
     res.json({ rips: json });
   } catch (e) {
     res.status(400).json({ error: e.message || 'No se pudo generar la factura CUPS' });
   }
+});
+
+router.post('/rips/:id/anular', async (req, res) => {
+  const row = await db.prepare('SELECT id, estado FROM rips_exportaciones WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: 'Exportación RIPS no encontrada' });
+  if (row.estado === 'anulado') {
+    return res.status(400).json({ error: 'Esta exportación RIPS ya está anulada' });
+  }
+  await db.prepare(`UPDATE rips_exportaciones SET estado = 'anulado' WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true, id: Number(row.id), estado: 'anulado' });
 });
 
 router.get('/rips/:id', async (req, res) => {
@@ -2072,11 +2356,26 @@ router.get('/rips/:id', async (req, res) => {
   res.json({ ...row, contenido_json: JSON.parse(row.contenido_json) });
 });
 
-router.get('/rips', async (_req, res) => {
+router.get('/rips', async (req, res) => {
+  const historiaId = Number(req.query.historia_id);
+  if (Number.isInteger(historiaId) && historiaId > 0) {
+    const rows = await db
+      .prepare(
+        `SELECT id, num_factura, fecha_generacion, historia_ids, estado
+         FROM rips_exportaciones
+         WHERE historia_ids = ?
+            OR historia_ids LIKE ?
+            OR historia_ids LIKE ?
+            OR historia_ids LIKE ?
+         ORDER BY id DESC LIMIT 20`
+      )
+      .all(`[${historiaId}]`, `[${historiaId},%`, `%,${historiaId},%`, `%,${historiaId}]`);
+    return res.json(rows);
+  }
   res.json(
     await db
       .prepare(
-        'SELECT id, num_factura, fecha_generacion, historia_ids FROM rips_exportaciones ORDER BY id DESC LIMIT 50'
+        'SELECT id, num_factura, fecha_generacion, historia_ids, estado FROM rips_exportaciones ORDER BY id DESC LIMIT 50'
       )
       .all()
   );

@@ -42,7 +42,7 @@ export function generarRips({
           fecha: h.fecha,
           autorizacion: it.numero_autorizacion || h.numero_autorizacion,
           codConsulta: it.cups_codigo,
-          codServicio: codigoServicio(it.cups_codigo),
+          codServicio: codServicioAtencion(h, it.cups_codigo),
           diagnostico: dx,
           vrServicio: valorLinea(it, tarifa),
           consecutivo: i + 1
@@ -55,7 +55,7 @@ export function generarRips({
           fecha: h.fecha,
           autorizacion: it.numero_autorizacion || h.numero_autorizacion,
           codProcedimiento: it.cups_codigo,
-          codServicio: codigoServicio(cupsConsultaAtencion),
+          codServicio: codServicioAtencion(h, it.cups_codigo),
           diagnostico: dx,
           vrServicio: valorLinea(it, tarifa),
           consecutivo: i + 1
@@ -69,7 +69,7 @@ export function generarRips({
           fecha: h.fecha,
           autorizacion: h.numero_autorizacion,
           codConsulta: '890701',
-          codServicio: codigoServicio('890701'),
+          codServicio: codServicioAtencion(h, '890701'),
           diagnostico: dx,
           vrServicio: tarifa('890701'),
           consecutivo: 1
@@ -84,7 +84,7 @@ export function generarRips({
             fecha: h.fecha,
             autorizacion: h.numero_autorizacion,
             codProcedimiento: mapTratamientoACups(d.tratamiento),
-            codServicio: codigoServicio('890701'),
+            codServicio: codServicioAtencion(h, '890701'),
             diagnostico: codigoCie(d.diagnostico_cie) || 'K021',
             vrServicio: tarifa(mapTratamientoACups(d.tratamiento)),
             consecutivo: i + 1
@@ -206,6 +206,12 @@ function valorLinea(it, tarifa) {
     ? Number(it.valor_unitario)
     : tarifa(it.cups_codigo);
   return (Number(unit) || 0) * cant;
+}
+
+function codServicioAtencion(historia, fallbackCups) {
+  const propio = historia?.cod_servicio_especialidad;
+  if (propio !== null && propio !== undefined && propio !== '') return propio;
+  return codigoServicio(fallbackCups);
 }
 
 function codigoServicio(cups) {
