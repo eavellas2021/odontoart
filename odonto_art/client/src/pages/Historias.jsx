@@ -17,6 +17,7 @@ import {
 } from '../components/PrintDocuments';
 import { EXAMENES_LABORATORIO, EXAMENES_IMAGEN } from '../data/examenes';
 import AlertaContagio from '../components/AlertaContagio';
+import { useBuilderWindow } from '../components/BuilderList';
 import {
   ENFERMEDADES_CONTAGIOSAS,
   parseAnamnesis,
@@ -808,6 +809,9 @@ export default function Historias() {
   const hcReadOnly = historia?.estado === 'cerrada';
   const firmaEsp = firmaMedicoActual();
 
+  const ventanaHistorias = useBuilderWindow(lista.length, 68, 420);
+  const ventanaPacientes = useBuilderWindow(pacientes.length, 64, 220);
+
   const alertaFormulario = evaluarRiesgoContagio({
     anamnesis: payloadAnamnesis(form),
     enfermedad_actual: form.enfermedad_actual,
@@ -884,8 +888,9 @@ export default function Historias() {
             </p>
           </div>
           {qPaciente.trim() && !buscandoPaciente && (
-            <div className="list-pick" style={{ marginBottom: '0.8rem', maxHeight: 220, overflow: 'auto' }}>
-              {pacientes.map((p) => (
+            <div className="list-pick builder-viewport" style={{ marginBottom: '0.8rem', maxHeight: ventanaPacientes.viewport }} onScroll={ventanaPacientes.onScroll}>
+              {ventanaPacientes.padBefore > 0 ? <div style={{ height: ventanaPacientes.padBefore }} /> : null}
+              {pacientes.slice(ventanaPacientes.start, ventanaPacientes.end).map((p) => (
                 <button
                   key={p.id}
                   type="button"
@@ -900,6 +905,7 @@ export default function Historias() {
                   </div>
                 </button>
               ))}
+              {ventanaPacientes.padAfter > 0 ? <div style={{ height: ventanaPacientes.padAfter }} /> : null}
               {!pacientes.length && (
                 <p style={{ color: 'var(--ink-soft)' }}>No hay pacientes con ese nombre o documento.</p>
               )}
@@ -923,8 +929,9 @@ export default function Historias() {
                 <button className="btn btn-primary btn-sm" onClick={crearHistoria}>Nueva atención</button>
               </div>
               <h3 style={{ fontSize: '1rem' }}>Atenciones por fecha</h3>
-              <div className="list-pick">
-                {lista.map((h) => (
+              <div className="list-pick builder-viewport" style={{ maxHeight: ventanaHistorias.viewport }} onScroll={ventanaHistorias.onScroll}>
+                {ventanaHistorias.padBefore > 0 ? <div style={{ height: ventanaHistorias.padBefore }} /> : null}
+                {lista.slice(ventanaHistorias.start, ventanaHistorias.end).map((h) => (
                   <button
                     key={h.id}
                     type="button"
@@ -937,6 +944,7 @@ export default function Historias() {
                     </div>
                   </button>
                 ))}
+                {ventanaHistorias.padAfter > 0 ? <div style={{ height: ventanaHistorias.padAfter }} /> : null}
                 {!lista.length && <p style={{ color: 'var(--ink-soft)' }}>Sin historias aún</p>}
               </div>
             </>

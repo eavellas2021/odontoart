@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import ComboBox from '../components/ComboBox';
+import { BuilderPad, useBuilderWindow } from '../components/BuilderList';
 
 function firmarUrl(token, lanBase) {
   const origin = (lanBase || window.location.origin || '').replace(/\/$/, '');
@@ -213,6 +214,8 @@ export default function Consentimientos() {
     reader.onload = () => setCustomTexto(String(reader.result || ''));
     reader.readAsText(file);
   }
+
+  const ventana = useBuilderWindow(list.length, 72, 440);
 
   return (
     <div>
@@ -453,7 +456,7 @@ export default function Consentimientos() {
             <option value="anulado">Anulados</option>
           </ComboBox>
         </div>
-        <div className="table-wrap">
+        <div className="table-wrap builder-viewport" style={{ maxHeight: ventana.viewport }} onScroll={ventana.onScroll}>
           <table>
             <thead>
               <tr>
@@ -467,7 +470,8 @@ export default function Consentimientos() {
               </tr>
             </thead>
             <tbody>
-              {list.map((c) => (
+              <BuilderPad height={ventana.padBefore} colSpan={7} />
+              {list.slice(ventana.start, ventana.end).map((c) => (
                 <tr key={c.id}>
                   <td>{c.fecha_firma || c.fecha_creacion}</td>
                   <td>
@@ -515,6 +519,7 @@ export default function Consentimientos() {
                   </td>
                 </tr>
               ))}
+              <BuilderPad height={ventana.padAfter} colSpan={7} />
               {!list.length && (
                 <tr>
                   <td colSpan={7} className="muted">

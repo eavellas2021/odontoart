@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
 import { findCie10, normalizeCie10 } from '../data/cie10';
 
 /** Campo CIE-10 con filtro por código o nombre. Al elegir, muestra el código y el detalle. */
@@ -13,22 +14,59 @@ export default function Cie10Field({
   const wrapRef = useRef(null);
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
-  const match = findCie10(catalogo, value);
+  const [remote, setRemote] = useState([]);
+  const [remotoSeleccionado, setRemotoSeleccionado] = useState(null);
+  const matchLocal = findCie10(catalogo, value);
+  const match = matchLocal || remotoSeleccionado;
   const typed = String(value || '').trim();
   const seleccionado = match ? `${match.codigo} — ${match.nombre}` : typed;
 
-  const filtered = useMemo(() => {
+  const filteredLocal = useMemo(() => {
     const q = query.trim().toLowerCase().replace(/\./g, '');
     const list = catalogo || [];
-    if (!q) return list.slice(0, 50);
+    if (!q) return list.slice(0, 40);
     return list
       .filter((c) => {
         const codigo = String(c.codigo || '').toLowerCase().replace(/\./g, '');
         const nombre = String(c.nombre || '').toLowerCase();
         return codigo.includes(q) || nombre.includes(q);
       })
-      .slice(0, 50);
+      .slice(0, 40);
   }, [catalogo, query]);
+  const tieneCatalogo = (catalogo || []).length > 0;
+  const filtered = tieneCatalogo ? filteredLocal : remote;
+
+  useEffect(() => {
+    const code = String(value || '').trim();
+    if (!code || matchLocal) {
+      setRemotoSeleccionado(matchLocal || null);
+      return undefined;
+    }
+    let cancel = false;
+    api
+      .get(`/cie10?codigo=${encodeURIComponent(code)}`)
+      .then((rows) => {
+        if (!cancel) setRemotoSeleccionado(rows[0] || null);
+      })
+      .catch(() => {
+        if (!cancel) setRemotoSeleccionado(null);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [value, matchLocal]);
+
+  useEffect(() => {
+    if (!open || tieneCatalogo) return undefined;
+    const handle = setTimeout(() => {
+      const q = query.trim();
+      api
+        .get(`/cie10?q=${encodeURIComponent(q)}&limit=40`)
+        .then((rows) => setRemote(Array.isArray(rows) ? rows : []))
+        .catch(() => setRemote([]));
+    }, 180);
+    return () => clearTimeout(handle);
+  }, [open, query, tieneCatalogo]);
 
   useEffect(() => {
     function onDoc(e) {

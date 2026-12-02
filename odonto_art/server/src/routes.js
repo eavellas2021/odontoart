@@ -94,7 +94,6 @@ router.get('/catalogos', async (_req, res) => {
     .all();
   const cfgRows = await db.prepare('SELECT clave, valor FROM configuracion').all();
   const cfg = Object.fromEntries(cfgRows.map((r) => [r.clave, r.valor]));
-  const cie10 = await db.prepare('SELECT codigo, nombre FROM cie10 WHERE activo = 1 ORDER BY codigo').all();
   const especialidadesRows = await db
     .prepare('SELECT nombre FROM especialidades WHERE activo = 1 ORDER BY nombre')
     .all();
@@ -114,8 +113,7 @@ router.get('/catalogos', async (_req, res) => {
       : ESPECIALIDADES,
     tiposAtencionAgenda: tiposAtencionConConfig(cfg),
     medicamentos: meds,
-    cups: tarifas.length ? tarifas : CUPS_ODONTOLOGIA,
-    cie10
+    cups: tarifas.length ? tarifas : CUPS_ODONTOLOGIA
   });
 });
 
@@ -124,6 +122,41 @@ registerConsentimientoRoutes(router);
 registerHcSignatureRoutes(router);
 
 router.use(authRequired);
+
+router.get('/cie10', async (req, res) => {
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 40));
+  const codigo = String(req.query.codigo || '').trim();
+  if (codigo) {
+    const compacto = codigo.replace(/[\s.]/g, '').toUpperCase();
+    const row = await db
+      .prepare(
+        `SELECT codigo, nombre FROM cie10
+         WHERE activo = 1 AND REPLACE(UPPER(codigo), '.', '') = ?
+         LIMIT 1`
+      )
+      .get(compacto);
+    return res.json(row ? [row] : []);
+  }
+  const q = String(req.query.q || '').trim().replace(/[%_\\]/g, '').slice(0, 80);
+  if (!q) {
+    const rows = await db
+      .prepare(`SELECT codigo, nombre FROM cie10 WHERE activo = 1 ORDER BY codigo LIMIT ${limit}`)
+      .all();
+    return res.json(rows);
+  }
+  const like = `%${q}%`;
+  const compacto = `%${q.replace(/[\s.]/g, '')}%`;
+  const rows = await db
+    .prepare(
+      `SELECT codigo, nombre FROM cie10
+       WHERE activo = 1
+         AND (codigo LIKE ? OR nombre LIKE ? OR REPLACE(codigo, '.', '') LIKE ?)
+       ORDER BY codigo
+       LIMIT ${limit}`
+    )
+    .all(like, like, compacto);
+  res.json(rows);
+});
 
 function codigoEspecialidad(valor) {
   const codigo = String(valor || '').trim();
@@ -273,7 +306,9 @@ async function loadTarifaFn() {
 }
 
 router.get('/cups', async (_req, res) => {
-  const rows = await db.prepare('SELECT * FROM cups_tarifas ORDER BY codigo').all();
+  const rows = await db
+    .prepare('SELECT codigo, nombre, tipo, valor, activo FROM cups_tarifas ORDER BY codigo LIMIT 1000')
+    .all();
   res.json(rows.length ? rows : CUPS_ODONTOLOGIA.map((c) => ({ ...c, activo: 1 })));
 });
 
@@ -440,6 +475,10 @@ router.post('/catalogos/importar-medicamentos', requireRole('admin'), async (req
   res.json({ ok: true, ...result });
 });
 
+const PACIENTE_LISTA = `id, tipo_identificacion, numero_identificacion, fecha_nacimiento, nombres, apellidos,
+  rh, ciudad, departamento, codigo_municipio, zona, telefono_movil, correo, ocupacion, sexo, estado_civil,
+  eps_codigo, eps_nombre, tipo_afiliado, numero_autorizacion`;
+
 /* ---------- Pacientes ---------- */
 function tokensBusquedaPaciente(q) {
   return String(q || '')
@@ -458,10 +497,10 @@ router.get('/pacientes', async (req, res) => {
     const haystack = "CONCAT_WS(' ', nombres, apellidos, numero_identificacion)";
     const where = tokens.map(() => `${haystack} LIKE ?`).join(' AND ');
     rows = await db
-      .prepare(`SELECT * FROM pacientes WHERE ${where} ORDER BY apellidos, nombres LIMIT 100`)
+      .prepare(`SELECT ${PACIENTE_LISTA} FROM pacientes WHERE ${where} ORDER BY apellidos, nombres LIMIT 100`)
       .all(...tokens.map((t) => `%${t}%`));
   } else {
-    rows = await db.prepare('SELECT * FROM pacientes ORDER BY apellidos, nombres LIMIT 200').all();
+    rows = await db.prepare(`SELECT ${PACIENTE_LISTA} FROM pacientes ORDER BY apellidos, nombres LIMIT 200`).all();
   }
   res.json(rows.map(enriquecerPaciente));
 });
@@ -583,9 +622,10 @@ router.put('/pacientes/:id', async (req, res) => {
 /* ---------- Especialistas ---------- */
 router.get('/especialistas', async (req, res) => {
   const todos = req.query.todos === '1' || req.query.todos === 'true';
+  const columnas = `id, nombres, apellidos, especialidad, registro_medico, documento_identificacion, firma_digital, activo`;
   const sql = todos
-    ? 'SELECT * FROM especialistas ORDER BY activo DESC, apellidos, nombres'
-    : 'SELECT * FROM especialistas WHERE activo = 1 ORDER BY apellidos, nombres';
+    ? `SELECT ${columnas} FROM especialistas ORDER BY activo DESC, apellidos, nombres LIMIT 300`
+    : `SELECT ${columnas} FROM especialistas WHERE activo = 1 ORDER BY apellidos, nombres LIMIT 300`;
   res.json(await db.prepare(sql).all());
 });
 
@@ -674,7 +714,8 @@ router.post('/especialistas/:id/activar', async (req, res) => {
 /* ---------- Agendas ---------- */
 router.get('/agendas', async (req, res) => {
   const { especialista_id, anio, mes, especialidad } = req.query;
-  let sql = `SELECT a.*, e.nombres || ' ' || e.apellidos AS especialista_nombre, e.especialidad
+  let sql = `SELECT a.id, a.especialista_id, a.anio, a.mes,
+             e.nombres || ' ' || e.apellidos AS especialista_nombre, e.especialidad
              FROM agendas a JOIN especialistas e ON e.id = a.especialista_id WHERE 1=1`;
   const params = [];
   if (especialista_id) {
@@ -693,7 +734,7 @@ router.get('/agendas', async (req, res) => {
     sql += ' AND a.mes = ?';
     params.push(mes);
   }
-  sql += ' ORDER BY a.anio DESC, a.mes DESC';
+  sql += ' ORDER BY a.anio DESC, a.mes DESC LIMIT 240';
   res.json(await db.prepare(sql).all(...params));
 });
 
@@ -797,7 +838,8 @@ async function getAgendaDetalle(id) {
 /* ---------- Citas ---------- */
 router.get('/citas', async (req, res) => {
   const { fecha, paciente_id, especialista_id, especialidad, desde, hasta, proximas } = req.query;
-  let sql = `SELECT c.*,
+  let sql = `SELECT c.id, c.paciente_id, c.especialista_id, c.slot_id, c.fecha, c.hora, c.motivo,
+      c.tipo_atencion, c.duracion_min, c.estado, c.fecha_recordatorio, c.recordatorio_enviado,
       p.nombres || ' ' || p.apellidos AS paciente_nombre,
       p.numero_identificacion,
       p.tipo_identificacion,
@@ -839,7 +881,7 @@ router.get('/citas', async (req, res) => {
     sql += ' AND e.especialidad = ?';
     params.push(especialidad);
   }
-  sql += ' ORDER BY c.fecha ASC, c.hora ASC';
+  sql += ' ORDER BY c.fecha ASC, c.hora ASC LIMIT 800';
   res.json(await db.prepare(sql).all(...params));
 });
 
@@ -1221,7 +1263,8 @@ router.get('/historias', async (req, res) => {
        FROM historias_clinicas h
        LEFT JOIN especialistas e ON e.id = h.especialista_id
        WHERE h.paciente_id = ?
-       ORDER BY h.fecha DESC, h.id DESC`
+       ORDER BY h.fecha DESC, h.id DESC
+       LIMIT 200`
     )
     .all(paciente_id);
   res.json(rows);
@@ -2039,7 +2082,8 @@ router.get('/facturas/relacion-atenciones', async (req, res) => {
 
 router.get('/facturas', async (req, res) => {
   const { paciente_id, historia_id } = req.query;
-  let sql = `SELECT f.*, p.nombres || ' ' || p.apellidos AS paciente_nombre, p.numero_identificacion,
+  let sql = `SELECT f.id, f.numero, f.paciente_id, f.historia_id, f.fecha, f.total, f.estado,
+             p.nombres || ' ' || p.apellidos AS paciente_nombre, p.numero_identificacion,
              p.tipo_identificacion, p.tipo_afiliado, p.telefono_movil, p.ciudad, p.nombres, p.apellidos,
              (SELECT r.id FROM rips_exportaciones r
               WHERE r.num_factura = f.numero AND COALESCE(r.estado, 'generado') <> 'anulado'

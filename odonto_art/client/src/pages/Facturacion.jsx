@@ -3,6 +3,7 @@ import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { PrintCuentaCobro } from '../components/PrintDocuments';
 import ComboBox from '../components/ComboBox';
+import { BuilderPad, useBuilderWindow } from '../components/BuilderList';
 
 function money(n) {
   return new Intl.NumberFormat('es-CO', {
@@ -221,6 +222,9 @@ export default function Facturacion() {
       setErr(ex.message);
     }
   }
+
+  const ventanaCups = useBuilderWindow(cups.length, 52, 440);
+  const ventanaFacturas = useBuilderWindow(facturas.length, 56, 440);
 
   return (
     <div>
@@ -473,6 +477,7 @@ export default function Facturacion() {
                 </div>
               </form>
             )}
+            <div className="table-wrap builder-viewport" style={{ maxHeight: ventanaCups.viewport }} onScroll={ventanaCups.onScroll}>
             <table>
               <thead>
                 <tr>
@@ -484,7 +489,8 @@ export default function Facturacion() {
                 </tr>
               </thead>
               <tbody>
-                {cups.map((c) => (
+                <BuilderPad height={ventanaCups.padBefore} colSpan={isAdmin ? 5 : 4} />
+                {cups.slice(ventanaCups.start, ventanaCups.end).map((c) => (
                   <tr key={c.codigo}>
                     <td>
                       <code>{c.codigo}</code>
@@ -549,13 +555,15 @@ export default function Facturacion() {
                     )}
                   </tr>
                 ))}
+                <BuilderPad height={ventanaCups.padAfter} colSpan={isAdmin ? 5 : 4} />
               </tbody>
             </table>
+            </div>
           </div>
 
           <div className="card">
             <h3>Facturas / cuentas recientes</h3>
-            <div className="table-wrap">
+            <div className="table-wrap builder-viewport" style={{ maxHeight: ventanaFacturas.viewport }} onScroll={ventanaFacturas.onScroll}>
               <table>
                 <thead>
                   <tr>
@@ -568,7 +576,8 @@ export default function Facturacion() {
                   </tr>
                 </thead>
                 <tbody>
-                  {facturas.map((f) => (
+                  <BuilderPad height={ventanaFacturas.padBefore} colSpan={6} />
+                  {facturas.slice(ventanaFacturas.start, ventanaFacturas.end).map((f) => (
                     <tr key={f.id}>
                       <td>{f.numero}</td>
                       <td>{f.paciente_nombre}</td>
@@ -595,6 +604,7 @@ export default function Facturacion() {
                       </td>
                     </tr>
                   ))}
+                  <BuilderPad height={ventanaFacturas.padAfter} colSpan={6} />
                 </tbody>
               </table>
             </div>

@@ -4,6 +4,7 @@ import { api } from '../api';
 import ComboBox from '../components/ComboBox';
 import { CameraCapture } from '../components/CameraCapture';
 import { exportPacientesExcel } from '../utils/excel';
+import { BuilderPad, useBuilderWindow } from '../components/BuilderList';
 
 const empty = {
   tipo_identificacion: 'CC',
@@ -132,11 +133,19 @@ export default function Pacientes() {
     await savePatient();
   }
 
-  function edit(p) {
-    setEditingId(p.id);
-    setForm({ ...empty, ...p, foto: p.foto || '' });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  async function edit(p) {
+    setErr('');
+    try {
+      const full = await api.get(`/pacientes/${p.id}`);
+      setEditingId(full.id);
+      setForm({ ...empty, ...full, foto: full.foto || '' });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (ex) {
+      setErr(ex.message);
+    }
   }
+
+  const ventana = useBuilderWindow(lista.length, 52, 440);
 
   const fotoObligatoria = config.foto_obligatoria === 'true';
 
@@ -300,7 +309,7 @@ export default function Pacientes() {
         </div>
       </form>
 
-      <div className="card table-wrap">
+      <div className="card table-wrap builder-viewport" style={{ maxHeight: ventana.viewport }} onScroll={ventana.onScroll}>
         <table>
           <thead>
             <tr>
@@ -313,7 +322,8 @@ export default function Pacientes() {
             </tr>
           </thead>
           <tbody>
-            {lista.map((p) => (
+            <BuilderPad height={ventana.padBefore} colSpan={6} />
+            {lista.slice(ventana.start, ventana.end).map((p) => (
               <tr key={p.id}>
                 <td>{p.tipo_identificacion} {p.numero_identificacion}</td>
                 <td>{p.nombres} {p.apellidos}</td>
@@ -323,6 +333,7 @@ export default function Pacientes() {
                 <td><button className="btn btn-ghost btn-sm" onClick={() => edit(p)}>Editar</button></td>
               </tr>
             ))}
+            <BuilderPad height={ventana.padAfter} colSpan={6} />
           </tbody>
         </table>
       </div>

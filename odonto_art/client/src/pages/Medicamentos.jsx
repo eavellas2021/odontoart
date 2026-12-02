@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
+import { BuilderPad, useBuilderWindow } from '../components/BuilderList';
 
 const VACIO = {
   codigo: '',
@@ -39,6 +40,7 @@ export default function Medicamentos({ embedded = false }) {
         .some((v) => String(v).toLowerCase().includes(q))
     );
   }, [lista, busqueda]);
+  const ventana = useBuilderWindow(visibles.length, 52, 440);
 
   function setCampo(campo, valor) {
     setForm((f) => ({ ...f, [campo]: valor }));
@@ -228,7 +230,7 @@ export default function Medicamentos({ embedded = false }) {
             placeholder="Código, nombre o presentación"
           />
         </div>
-        <div className="table-wrap">
+        <div className="table-wrap builder-viewport" style={{ maxHeight: ventana.viewport }} onScroll={ventana.onScroll}>
           <table>
             <thead>
               <tr>
@@ -242,7 +244,8 @@ export default function Medicamentos({ embedded = false }) {
               </tr>
             </thead>
             <tbody>
-              {visibles.map((m) => (
+              <BuilderPad height={ventana.padBefore} colSpan={7} />
+              {visibles.slice(ventana.start, ventana.end).map((m) => (
                 <tr key={m.codigo}>
                   <td><code>{m.codigo}</code></td>
                   <td>{m.nombre}</td>
@@ -259,6 +262,7 @@ export default function Medicamentos({ embedded = false }) {
                   </td>
                 </tr>
               ))}
+              <BuilderPad height={ventana.padAfter} colSpan={7} />
               {!visibles.length && (
                 <tr>
                   <td colSpan={7} className="muted">

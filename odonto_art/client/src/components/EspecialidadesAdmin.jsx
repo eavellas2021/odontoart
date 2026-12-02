@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { BuilderPad, useBuilderWindow } from './BuilderList';
 
 export default function EspecialidadesAdmin({ onChange }) {
   const [rows, setRows] = useState([]);
@@ -65,6 +66,8 @@ export default function EspecialidadesAdmin({ onChange }) {
     }
   }
 
+  const ventana = useBuilderWindow(rows.length, 56, 440);
+
   return (
     <div className="card no-print" style={{ marginTop: 16 }}>
       <h3>Especialidades destino</h3>
@@ -96,7 +99,7 @@ export default function EspecialidadesAdmin({ onChange }) {
           <button className="btn btn-primary" type="submit">Crear</button>
         </div>
       </form>
-      <div className="table-wrap" style={{ marginTop: 12 }}>
+      <div className="table-wrap builder-viewport" style={{ marginTop: 12, maxHeight: ventana.viewport }} onScroll={ventana.onScroll}>
         <table>
           <thead>
             <tr>
@@ -107,7 +110,8 @@ export default function EspecialidadesAdmin({ onChange }) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => (
+            <BuilderPad height={ventana.padBefore} colSpan={4} />
+            {rows.slice(ventana.start, ventana.end).map((r) => (
               <tr key={r.id}>
                 <td>
                   {editId === r.id ? (
@@ -161,6 +165,7 @@ export default function EspecialidadesAdmin({ onChange }) {
                 </td>
               </tr>
             ))}
+            <BuilderPad height={ventana.padAfter} colSpan={4} />
             {!rows.length && (
               <tr>
                 <td colSpan={4} className="muted">Sin especialidades</td>

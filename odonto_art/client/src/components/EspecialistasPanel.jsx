@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import ComboBox from './ComboBox';
 import { fileToFirmaDataUrl } from '../utils/firma';
+import { BuilderPad, useBuilderWindow } from './BuilderList';
 
 function esActivo(esp) {
   return Number(esp?.activo) === 1;
@@ -132,6 +133,8 @@ export default function EspecialistasPanel() {
     }
   }
 
+  const ventana = useBuilderWindow(lista.length, 108, 480);
+
   return (
     <div style={{ display: 'grid', gap: '1rem', maxWidth: 960 }}>
       {err && <div className="alert">{err}</div>}
@@ -141,7 +144,7 @@ export default function EspecialistasPanel() {
         <p className="muted" style={{ margin: '0.4rem 0 1rem' }}>
           Edite datos, inactive a quien ya no atiende y cargue la firma para el consentimiento informado.
         </p>
-        <div className="table-wrap">
+        <div className="table-wrap builder-viewport" style={{ maxHeight: ventana.viewport }} onScroll={ventana.onScroll}>
           <table>
             <thead>
               <tr>
@@ -153,7 +156,8 @@ export default function EspecialistasPanel() {
               </tr>
             </thead>
             <tbody>
-              {lista.map((x) => (
+              <BuilderPad height={ventana.padBefore} colSpan={5} />
+              {lista.slice(ventana.start, ventana.end).map((x) => (
                 <tr key={x.id} style={esActivo(x) ? undefined : { opacity: 0.72 }}>
                   <td>
                     {x.apellidos} {x.nombres}
@@ -248,6 +252,7 @@ export default function EspecialistasPanel() {
                   </td>
                 </tr>
               ))}
+              <BuilderPad height={ventana.padAfter} colSpan={5} />
               {!lista.length && (
                 <tr>
                   <td colSpan={5} className="muted">
