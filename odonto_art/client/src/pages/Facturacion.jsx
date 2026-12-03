@@ -242,7 +242,7 @@ export default function Facturacion() {
         <form className="card no-print" onSubmit={descargarRelacion} style={{ marginBottom: '1rem' }}>
           <h3 style={{ marginTop: 0 }}>Relación de pacientes atendidos</h3>
           <p className="muted" style={{ marginTop: 0 }}>
-            Descarga el Excel de los servicios facturados en el mes: documento, régimen, autorización, nombres, CUPS, valores, factura, diagnóstico, municipio y sector.
+            Descarga el Excel de las facturas generadas en el mes, aunque la atención sea de otro mes. Incluye documento, régimen, autorización, nombres, CUPS, valores, factura, diagnóstico, municipio y sector. Elija la EPS o Todas.
           </p>
           <div className="form-grid">
             <div className="field">

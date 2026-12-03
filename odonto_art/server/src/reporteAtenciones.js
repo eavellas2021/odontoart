@@ -123,6 +123,49 @@ export function filasRelacion(registros) {
   });
 }
 
+export function lineasServiciosJson(json, fechaFactura, numeroFactura) {
+  const salida = [];
+  const fecha = fechaCorta(fechaFactura);
+  const numero = String(numeroFactura || json?.numFactura || '').trim();
+  for (const usuario of json?.usuarios || []) {
+    const base = {
+      tipo_identificacion: usuario.tipoDocumentoIdentificacion || '',
+      numero_identificacion: String(usuario.numDocumentoIdentificacion || '').trim(),
+      tipo_afiliado: usuario.tipoUsuario || '',
+      fecha_nacimiento: usuario.fechaNacimiento || '',
+      sexo: usuario.codSexo || '',
+      numero_factura: numero,
+      fecha_factura: fecha
+    };
+    const servicios = usuario.servicios || {};
+    for (const consulta of servicios.consultas || []) {
+      salida.push({
+        ...base,
+        fecha_atencion: consulta.fechaInicioAtencion,
+        autorizacion: consulta.numAutorizacion || '',
+        cups_codigo: consulta.codConsulta || '',
+        servicio: '',
+        cantidad: 1,
+        valor_unitario: consulta.vrServicio,
+        diagnostico_cie: consulta.codDiagnosticoPrincipal || ''
+      });
+    }
+    for (const procedimiento of servicios.procedimientos || []) {
+      salida.push({
+        ...base,
+        fecha_atencion: procedimiento.fechaInicioAtencion,
+        autorizacion: procedimiento.numAutorizacion || '',
+        cups_codigo: procedimiento.codProcedimiento || '',
+        servicio: '',
+        cantidad: 1,
+        valor_unitario: procedimiento.vrServicio,
+        diagnostico_cie: procedimiento.codDiagnosticoPrincipal || ''
+      });
+    }
+  }
+  return salida;
+}
+
 export function libroRelacion({ epsNombre, anio, mes, registros }) {
   const titulo = tituloRelacion(epsNombre, anio, mes);
   const hoja = XLSX.utils.aoa_to_sheet([[titulo], COLUMNAS, ...filasRelacion(registros)]);

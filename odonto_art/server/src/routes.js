@@ -22,7 +22,7 @@ import {
 } from './catalogs.js';
 import { enriquecerPaciente, generarRips } from './rips.js';
 import { generarFacturaCups } from './facturaCups.js';
-import { libroRelacion } from './reporteAtenciones.js';
+import { libroRelacion, lineasServiciosJson } from './reporteAtenciones.js';
 import {
   TIPOS_ATENCION,
   tipoAtencionByCodigo,
@@ -1310,17 +1310,61 @@ async function copiarHallazgosPrevios(pacienteId, historiaId) {
   const historia = await db
     .prepare('SELECT tipo_odontograma FROM historias_clinicas WHERE id = ?')
     .get(historiaId);
+  const catalogo = catalogoDientes(historia?.tipo_odontograma);
+  const permitidos = new Set(catalogo.map((n) => String(n)));
   const existentes = new Set(
     (await db.prepare('SELECT numero_diente FROM odontograma_dientes WHERE historia_id = ?').all(historiaId)).map(
       (r) => String(r.numero_diente)
     )
   );
+  const yaEstaban = new Set(existentes);
+
+  const previaOdonto = await db
+    .prepare(
+      `SELECT h.id
+       FROM historias_clinicas h
+       WHERE h.paciente_id = ? AND h.id <> ?
+         AND EXISTS (SELECT 1 FROM odontograma_dientes d WHERE d.historia_id = h.id)
+       ORDER BY h.fecha DESC, h.id DESC
+       LIMIT 1`
+    )
+    .get(pacienteId, historiaId);
+
+  if (previaOdonto) {
+    const previos = await db
+      .prepare(
+        `SELECT numero_diente, superficie, condicion, diagnostico, diagnostico_cie, tratamiento, observaciones
+         FROM odontograma_dientes WHERE historia_id = ?`
+      )
+      .all(previaOdonto.id);
+    const copiar = await db.prepare(
+      `INSERT INTO odontograma_dientes
+       (historia_id, numero_diente, superficie, condicion, diagnostico, diagnostico_cie, tratamiento, observaciones)
+       VALUES (?,?,?,?,?,?,?,?)`
+    );
+    for (const d of previos) {
+      const numero = String(d.numero_diente);
+      if (!permitidos.has(numero) || yaEstaban.has(numero)) continue;
+      await copiar.run(
+        historiaId,
+        d.numero_diente,
+        d.superficie || null,
+        d.condicion || null,
+        d.diagnostico || null,
+        d.diagnostico_cie || null,
+        d.tratamiento || null,
+        d.observaciones || null
+      );
+      existentes.add(numero);
+    }
+  }
+
   const ins = await db.prepare(
     `INSERT INTO odontograma_dientes
      (historia_id, numero_diente, condicion)
      VALUES (?,?,?)`
   );
-  for (const numero of catalogoDientes(historia?.tipo_odontograma)) {
+  for (const numero of catalogo) {
     if (existentes.has(String(numero))) continue;
     await ins.run(historiaId, numero, 'Sano');
   }
@@ -2013,6 +2057,89 @@ router.put('/facturas/consecutivo', async (req, res) => {
   });
 });
 
+function pacienteCoincideEps(paciente, eps, epsNombre) {
+  if (!eps) return true;
+  if (!paciente) return false;
+  if (String(paciente.eps_codigo || '') === eps) return true;
+  const nombre = String(paciente.eps_nombre || '').trim().toUpperCase();
+  const esperado = String(epsNombre || eps).trim().toUpperCase();
+  return Boolean(nombre) && nombre === esperado;
+}
+
+async function lineasFacturasGeneradas(anio, mes, eps, epsNombre, yaIncluidas) {
+  const exportaciones = await db
+    .prepare(
+      `SELECT id, num_factura, fecha_generacion, contenido_json
+       FROM rips_exportaciones
+       WHERE COALESCE(estado, 'generado') <> 'anulado'
+         AND YEAR(fecha_generacion) = ?
+         AND MONTH(fecha_generacion) = ?
+       ORDER BY id DESC`
+    )
+    .all(anio, mes);
+  const numerosYa = new Set((yaIncluidas || []).map((r) => String(r.numero_factura || '').trim()).filter(Boolean));
+  const vistas = new Set();
+  const lineas = [];
+  for (const exp of exportaciones) {
+    const numero = String(exp.num_factura || '').trim();
+    const clave = numero || `id:${exp.id}`;
+    if (vistas.has(clave)) continue;
+    vistas.add(clave);
+    if (numero && numerosYa.has(numero)) continue;
+    let json;
+    try {
+      json = JSON.parse(exp.contenido_json);
+    } catch {
+      continue;
+    }
+    lineas.push(...lineasServiciosJson(json, exp.fecha_generacion, numero));
+  }
+  if (!lineas.length) return [];
+
+  const documentos = [...new Set(lineas.map((l) => l.numero_identificacion).filter(Boolean))];
+  const pacientes = new Map();
+  if (documentos.length) {
+    const marcas = documentos.map(() => '?').join(',');
+    const rows = await db
+      .prepare(
+        `SELECT tipo_identificacion, numero_identificacion, tipo_afiliado, nombres, apellidos,
+                fecha_nacimiento, sexo, ciudad, zona, eps_codigo, eps_nombre
+         FROM pacientes WHERE numero_identificacion IN (${marcas})`
+      )
+      .all(...documentos);
+    for (const p of rows) pacientes.set(String(p.numero_identificacion), p);
+  }
+
+  const codigos = [...new Set(lineas.map((l) => String(l.cups_codigo || '').trim()).filter(Boolean))];
+  const nombresCups = new Map();
+  if (codigos.length) {
+    const marcas = codigos.map(() => '?').join(',');
+    const rows = await db
+      .prepare(`SELECT codigo, nombre FROM cups_tarifas WHERE codigo IN (${marcas})`)
+      .all(...codigos);
+    for (const c of rows) nombresCups.set(String(c.codigo), c.nombre);
+  }
+
+  return lineas
+    .map((linea) => {
+      const paciente = pacientes.get(linea.numero_identificacion);
+      if (!pacienteCoincideEps(paciente, eps, epsNombre)) return null;
+      return {
+        ...linea,
+        tipo_identificacion: paciente?.tipo_identificacion || linea.tipo_identificacion,
+        tipo_afiliado: paciente?.tipo_afiliado || linea.tipo_afiliado,
+        apellidos: paciente?.apellidos || '',
+        nombres: paciente?.nombres || '',
+        fecha_nacimiento: paciente?.fecha_nacimiento || linea.fecha_nacimiento,
+        sexo: paciente?.sexo || linea.sexo,
+        servicio: nombresCups.get(String(linea.cups_codigo || '').trim()) || linea.cups_codigo,
+        ciudad: paciente?.ciudad || '',
+        zona: paciente?.zona || ''
+      };
+    })
+    .filter(Boolean);
+}
+
 router.get('/facturas/relacion-atenciones', async (req, res) => {
   const anio = Number(req.query.anio);
   const mes = Number(req.query.mes);
@@ -2064,11 +2191,17 @@ router.get('/facturas/relacion-atenciones', async (req, res) => {
        ORDER BY COALESCE(h.fecha, f.fecha), f.id, i.id`
     )
     .all(anio, mes, eps, eps, epsRow?.nombre || eps);
+  const desdeJson = await lineasFacturasGeneradas(anio, mes, eps, epsRow?.nombre || eps, registros);
+  const registrosMes = [...registros, ...desdeJson].sort((a, b) => {
+    const fecha = String(a.fecha_atencion || '').localeCompare(String(b.fecha_atencion || ''));
+    if (fecha) return fecha;
+    return String(a.numero_factura || '').localeCompare(String(b.numero_factura || ''));
+  });
   const buffer = libroRelacion({
     epsNombre: eps ? epsRow?.nombre || eps : 'TODAS LAS EPS',
     anio,
     mes,
-    registros
+    registros: registrosMes
   });
   const mesTxt = String(mes).padStart(2, '0');
   const epsArchivo = String(epsRow?.nombre || eps || 'TODAS').replace(/[^\w]+/g, '_');
